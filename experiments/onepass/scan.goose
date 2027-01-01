@@ -39,10 +39,12 @@ fn init_sigs() {
 }
 
 // Jumps over what follows an instruction in code that was checked.
+fn skip_memarg() { if u() >= 64 { skip_leb(); } skip_leb(); }
 fn skip_immediate(op: i64) {
     if op >= 0x45 && op <= 0xc4 { return; }
-    if (op >= 0x28 && op <= 0x3e) || op == 0x11 { skip_leb(); skip_leb(); }
-    else if (op >= 0x02 && op <= 0x04) || op == 0x0c || op == 0x0d || op == 0x10 || op == 0x12 || (op >= 0x20 && op <= 0x42) { skip_leb(); }
+    if op >= 0x28 && op <= 0x3e { skip_memarg(); }
+    else if op == 0x11 { skip_leb(); skip_leb(); }
+    else if (op >= 0x02 && op <= 0x04) || op == 0x0c || op == 0x0d || op == 0x10 || op == 0x12 || (op >= 0x20 && op <= 0x42) || op == 0xd0 { skip_leb(); }
     else if op == 0x0e { for _ in u() + 1 { skip_leb(); } }
     else if op == 0x1c { p += 2; }
     else if op == 0x43 { p += 4; }
@@ -52,7 +54,9 @@ fn skip_immediate(op: i64) {
     else if op == 0xfc { let k = u(); if k == 8 || k == 9 { skip_leb(); } p += if k == 10 { 2 } else if k == 8 || k == 11 { 1 } else { 0 }; }
     else if op == 0xfd {
         let k = u();
-        if k == 0 || k == 11 { skip_leb(); skip_leb(); } else if k == 12 { p += 16; } else if k >= 21 && k <= 34 { p += 1; }
+        if k <= 11 || (k >= 84 && k <= 93) { skip_memarg(); }
+        if k == 12 || k == 13 { p += 16; }
+        if (k >= 21 && k <= 34) || (k >= 84 && k <= 91) { p += 1; }
     }
 }
 
@@ -78,15 +82,29 @@ fn take_any() -> i64 {
     return t;
 }
 inline fn give(t: i64) { on.push(t as! u8); }
-fn take_all(from: i64, n: i64) { for i in n { take(tys[from + n - 1 - i]); } }
-fn give_all(from: i64, n: i64) { for i in n { on.push(tys[from + i]); } }
+fn take_all(from: i64, n: i64) { for i in n { take(strict[from + n - 1 - i]); } }
+fn give_all(from: i64, n: i64) { for i in n { on.push(strict[from + i]); } }
 fn unreachable() { on.resize(floor, 0); loose = true; }
 fn address() -> i64 { if !has_memory { bad("there is no memory at"); } return if mem64 { I64 } else { I32 }; }
-fn alignment(most: i64) {
-    if u() > most { bad("an alignment is too large at"); }
-    if mem64 { let _ = u64_leb(); } else { let _ = u(); }
+// The immediates of a load or store. Gives the type of the address.
+fn memarg(most: i64, writes: bool) -> i64 {
+    var align = u();
+    var k: i64 = 0;
+    if align >= 64 { align -= 64; k = u(); }
+    if align > most { bad("an alignment is too large at"); }
+    let a = memory_type(k, writes);
+    if a == I64 { let _ = u64_leb(); } else { let _ = u(); }
+    return a;
+}
+fn memory_type(k: i64, writes: bool) -> i64 {
+    let a = address();
+    if k == 0 { return a; }
+    if k > views.len { bad("there is no such memory at"); }
+    if writes && views[k - 1].role == READS { bad("this memory of the host is only for reading, at"); }
+    return I32;
 }
 fn zero() { if byte() != 0 { bad("only one memory and one table are supported at"); } }
+fn has_functions() -> bool { return lists.len > 0 && lists[0].cell < 0; }
 
 fn open_label(op: i64) {
     var x = Label { op: op as! u8, loose: loose, floor: 0, params: 0, np: 0, results: 0, nr: 0 };
@@ -107,7 +125,7 @@ fn close_label() {
     let x = labels[labels.len - 1];
     take_all(x.results, x.nr);
     if on.len != floor { bad("a block leaves too many values at"); }
-    if x.op == 0x04 && tys[x.params..x.params + x.np] != tys[x.results..x.results + x.nr] { bad("an if without an else changes its values at"); }
+    if x.op == 0x04 && strict[x.params..x.params + x.np] != strict[x.results..x.results + x.nr] { bad("an if without an else changes its values at"); }
     labels.pop_n(1);
     floor = x.floor; loose = x.loose;
     give_all(x.results, x.nr);
@@ -131,7 +149,7 @@ fn check_table() {
         for i in k {
             let at = on.len - 1 - i;
             if at < floor { if !loose { bad("a value is missing at"); } break; }
-            if on[at] != 0 && on[at] != tys[from + k - 1 - i] { bad("a value has the wrong type at"); }
+            if on[at] != 0 && on[at] != strict[from + k - 1 - i] { bad("a value has the wrong type at"); }
         }
     }
     unreachable();
@@ -141,7 +159,7 @@ fn check_call(ty: i64, last: bool) {
     take_all(t.params, t.np);
     if !last { give_all(t.results, t.nr); return; }
     let r = labels[0];
-    if tys[t.results..t.results + t.nr] != tys[r.results..r.results + r.nr] { bad("a last call gives the wrong results at"); }
+    if strict[t.results..t.results + t.nr] != strict[r.results..r.results + r.nr] { bad("a last call gives the wrong results at"); }
     unreachable();
 }
 fn check_misc() {
@@ -152,57 +170,52 @@ fn check_misc() {
         if op == 9 { return; }
     }
     else if op != 10 && op != 11 { fail("unsupported instruction 0xfc", op); }
-    let a = address();
-    zero();
-    if op == 10 { zero(); }
-    take(if op == 8 { I32 } else { a }); take(if op == 10 { a } else { I32 }); take(a);
+    let a = if op == 8 { zero(); address() } else { memory_type(u(), true) };
+    let b = if op == 10 { memory_type(u(), false) } else { I32 };
+    take(if op == 8 || (op == 10 && a != b) { I32 } else { a }); take(b); take(a);
 }
-// Instructions that work on each half of a v128 alone: the opcode for AVX2, its
-// prefix above it, then its map.
-fn lanes(op: i64) -> i64 {
-    if op == 55 { return 0x10176; }                   // i32x4.eq
-    if op == 59 { return 0x10166; }                   // gt_s
-    if op == 62 { return 0x2013b; }                   // le_u, from the minimum
-    if op == 171 { return 0x101f2; }                  // shl
-    if op == 172 { return 0x101e2; }                  // shr_s
-    if op == 173 { return 0x101d2; }                  // shr_u
-    if op == 174 { return 0x101fe; }                  // add
-    if op == 177 { return 0x101fa; }                  // sub
-    if op == 181 { return 0x20140; }                  // mul
-    if op == 228 { return 0x10058; }                  // f32x4.add
-    if op == 229 { return 0x1005c; }                  // sub
-    if op == 230 { return 0x10059; }                  // mul
-    if op == 231 { return 0x1005e; }                  // div
-    return 0;
+// What each vector instruction takes: l an address, s an address and a vector,
+// p a number for all lanes, x a lane or what it is loaded or stored with, k and
+// m bytes that follow, u b c one to three vectors, h a vector and a count, t a
+// vector for an i32.
+let KINDS = "lllllllllllskmbppppppxxxxxxxxxxxxxxbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbubbbbctxxxxxxxxlluuuuuttbbuuuuhhhbbbbbbuubbbbubuuuuuubttbbuuuuhhhbbbbbbubbbbb.bbbbbuu.tt..uuuuhhhb..b...bbbbbb.bbbbuu.tt..uuuuhhhb..b...bbbbbbbbbbbuu.ubbbbbbbbuu.ubbbbbbbbuuuuuuuu";
+// The type and the size of the lanes that single numbers go to or come from.
+fn lane_type(op: i64) -> i64, i64 {
+    if op >= 84 { return V128, 8 << ((op - 84) & 3); }
+    let k = if op <= 20 { op - 15 } else if op <= 26 { (op - 21) / 3 } else { (op - 27) / 2 + 2 };
+    let types: i64[6] = [I32, I32, I32, I64, F32, F64]; let sizes: i64[6] = [8, 16, 32, 64, 32, 64];
+    return types[k], sizes[k];
 }
-// One lane of 32 or 64 bits: its type if the instruction reads or sets one.
-fn lane_type(op: i64) -> i64 {
-    if op == 27 || op == 28 { return I32; }
-    if op == 29 || op == 30 { return I64; }
-    if op == 31 || op == 32 { return F32; }
-    if op == 33 || op == 34 { return F64; }
-    return 0;
-}
-fn splat_type(op: i64) -> i64 { return if op >= 17 && op <= 20 { op - 16 } else { 0 }; }
+fn replaces(op: i64) -> bool { return op == 23 || op == 26 || (op >= 28 && (op & 1) == 0); }
+var whole: bool = false; // a v128 is one value, because the function computes with some
 fn check_vector() {
     let op = u();
-    if op == 0 { let a = address(); alignment(4); take(a); give(V128); }
-    else if op == 11 { let a = address(); alignment(4); take(V128); take(a); }
-    else if op == 12 { p += 16; give(V128); }
-    else if splat_type(op) != 0 { take(splat_type(op)); give(V128); }
-    else if lane_type(op) != 0 {
-        let ty = lane_type(op);
-        if byte() >= (if op < 29 || op == 31 || op == 32 { 4 } else { 2 }) { bad("there is no such lane at"); }
-        if (op & 1) == 0 { take(ty); }
-        take(V128);
-        give(if (op & 1) == 0 { V128 } else { ty });
+    if op != 0 && !(op == 11 || op == 12 || op == 18 || op == 29 || op == 30 || op == 92 || op == 93) { whole = true; }
+    let kind: i64 = if op < 256 { KINDS[op] } else { '.' };
+    if kind == '.' { fail("unsupported vector instruction", op); }
+    if kind == 'l' {
+        let most: i64[11] = [4, 3, 3, 3, 3, 3, 3, 0, 1, 2, 3];
+        take(memarg(if op > 90 { op - 90 } else { most[op] }, false)); give(V128);
     }
-    else if op == 77 { take(V128); give(V128); }
-    else if op == 82 { take(V128); take(V128); take(V128); give(V128); }
-    else if op == 83 { take(V128); give(I32); }
-    else if op >= 171 && op <= 173 { take(I32); take(V128); give(V128); }
-    else if (op >= 55 && op <= 64) || (op >= 78 && op <= 81) || lanes(op) != 0 { take(V128); take(V128); give(V128); }
-    else { fail("unsupported vector instruction", op); }
+    else if kind == 's' { let a = memarg(4, true); take(V128); take(a); }
+    else if kind == 'k' { p += 16; give(V128); }
+    else if kind == 'p' { let ty, _ = lane_type(op); take(ty); give(V128); }
+    else if kind == 'x' {
+        let ty, bits = lane_type(op);
+        let a = if ty == V128 { memarg((op - 84) & 3, op >= 88) } else { 0 };
+        if byte() >= 128 / bits { bad("there is no such lane at"); }
+        if ty != V128 && replaces(op) { take(ty); }
+        take(V128);
+        if ty == V128 { take(a); }
+        if op < 88 { give(if replaces(op) || ty == V128 { V128 } else { ty }); }
+    }
+    else {
+        if kind == 'm' { for _ in 16 { if byte() >= 32 { bad("there is no such lane at"); } } }
+        if kind == 'h' { take(I32); }
+        if kind == 'c' { take(V128); }
+        if kind == 'c' || kind == 'b' || kind == 'm' { take(V128); }
+        take(V128); give(if kind == 't' { I32 } else { V128 });
+    }
 }
 fn tag() -> FType { let t = u(); if t >= tags.len { bad("there is no such tag at"); } return types[tags[t].ty]; }
 fn local(x: i64) -> i64 { if x >= local_ty.len { bad("there is no such local at"); } return local_ty[x]; }
@@ -244,7 +257,7 @@ fn scan(t: FType, end: i64) {
     let start = p;
     set_start.clear(); set_len.clear(); set_flags.clear(); sets.clear(); scans.clear(); touches.clear();
     listed.clear(); listed.resize(nvars, 0); touch_of.clear(); touch_of.resize(nvars, 0);
-    labels.clear(); on.clear(); floor = 0; loose = false;
+    labels.clear(); on.clear(); floor = 0; loose = false; whole = false;
     labels.push(Label { op: 0x02, loose: false, floor: 0, params: 0, np: 0, results: t.results as! u32, nr: t.nr as! u32 });
     var from: i64 = -1; var step: i64 = 0; var count: i64 = 0; // local.get from, i64.const step, i64.add
     while labels.len > 0 {
@@ -276,8 +289,7 @@ fn scan(t: FType, end: i64) {
         }
         count = 0;
         if s != 0 {
-            let a = address();
-            alignment(s >> 4);
+            let a = memarg(s >> 4, op >= 0x36);
             if op < 0x36 { take(a); give(s & 15); } else { take(s & 15); take(a); flag(1); }
         }
         else if op == 0x41 { let _ = sleb(32); give(I32); }
@@ -307,14 +319,14 @@ fn scan(t: FType, end: i64) {
         else if op == 0x11 {
             let ty = u();
             if ty >= types.len { bad("there is no such type at"); }
-            if table_count == 0 { bad("there is no table at"); }
+            if !has_functions() { bad("there is no table at"); }
             zero();
             take(I32); check_call(ty, false); flag(3);
         }
         else if op == 0x13 {
             let ty = u();
             if ty >= types.len { bad("there is no such type at"); }
-            if table_count == 0 { bad("there is no table at"); }
+            if !has_functions() { bad("there is no table at"); }
             zero();
             take(I32); check_call(ty, true); flag(3);
         }
@@ -330,7 +342,7 @@ fn scan(t: FType, end: i64) {
                 if kind != 0 && kind != 2 { fail("unsupported catch at", p); }
                 let t = if kind == 0 { tag() } else { FType { params: 0, np: 0, results: 0, nr: 0 } };
                 let r, n = label_types(u() + 1);
-                if tys[t.params..t.params + t.np] != tys[r..r + n] { bad("a label takes other values than an exception carries at"); }
+                if strict[t.params..t.params + t.np] != strict[r..r + n] { bad("a label takes other values than an exception carries at"); }
             }
         }
         else if op == 0x0f { let r = labels[0]; take_all(r.results, r.nr); unreachable(); }
@@ -338,25 +350,35 @@ fn scan(t: FType, end: i64) {
         else if op == 0x00 { unreachable(); }
         else if op == 0x01 {}
         else if op == 0x1a { let _ = take_any(); }
-        else if op == 0x1b { take(I32); let y = take_any(); let x = take_any(); if x != 0 && y != 0 && x != y { bad("a value has the wrong type at"); } give(max(x, y)); }
+        else if op == 0x1b { take(I32); let y = take_any(); let x = take_any(); if x == REF || y == REF || (x != 0 && y != 0 && x != y) { bad("a value has the wrong type at"); } give(max(x, y)); }
         else if op == 0x1c {
             if u() != 1 { bad("a select must have one type at"); }
             let ty = val_type(byte());
             take(I32); take(ty); take(ty); give(ty);
         }
         else if op == 0x23 || op == 0x24 {
-            let g = u();
-            if g >= globals.len { bad("there is no such global at"); }
-            if op == 0x23 { give(globals[g].ty); }
+            let k = u();
+            if k >= global_at.len { bad("there is no such global at"); }
+            let g: i64 = global_at[k];
+            if op == 0x23 { give(global_type(g)); }
             else {
                 if !globals[g].mutable { bad("a constant global is set at"); }
-                take(globals[g].ty);
-                if scans.len > 0 { touch(nlocals + g, ANYHOW); }
+                take(global_type(g));
+                if scans.len > 0 { touch(nlocals + g, ANYHOW); if globals[g].wide { touch(nlocals + g + 1, ANYHOW); } }
             }
         }
         else if op == 0x43 { p += 4; give(F32); }
         else if op == 0x44 { p += 8; give(F64); }
-        else if op == 0x3f { let a = address(); zero(); give(a); }
+        else if op == 0x3f { give(memory_type(u(), false)); }
+        else if op == 0x25 || op == 0x26 {
+            let k = u();
+            if k >= lists.len || lists[k].cell < 0 { fail("unsupported table instruction at", p); }
+            if op == 0x26 { take(REF); }
+            take(I32); flag(1);
+            if op == 0x25 { give(REF); }
+        }
+        else if op == 0xd0 { if byte() != 0x6f { fail("unsupported reference at", p); } give(REF); }
+        else if op == 0xd1 { take(REF); give(I32); }
         else if op == 0x40 { let a = address(); zero(); take(a); give(a); if scans.len > 0 { touch(nvars - 1, ANYHOW); } }
         else if op == 0xfc { check_misc(); flag(1); }
         else if op == 0xfd { check_vector(); flag(1); }

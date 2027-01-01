@@ -6,6 +6,7 @@ const RAX: i64 = 0; const RCX: i64 = 1; const RDX: i64 = 2; const RBX: i64 = 3;
 const RSP: i64 = 4; const RBP: i64 = 5; const RSI: i64 = 6; const RDI: i64 = 7;
 const R8: i64 = 8; const R9: i64 = 9; const R10: i64 = 10; const R11: i64 = 11;
 const R12: i64 = 12; const R13: i64 = 13; const R14: i64 = 14; const R15: i64 = 15;
+var ctx: i64 = R15; // where the globals are: R14 if they can be apart from the memory
 const NOREG: i64 = -1;
 
 // Shared with the worker processes, so finished code needs no copy.

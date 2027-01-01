@@ -5,6 +5,7 @@ import scan;
 import ir;
 import range;
 import fold;
+import lanes;
 
 struct Frame {
     kind: u8, height: u32, bb: u32, edges: u32 = 0, tail: u32 = 0, count: u32 = 0,
@@ -288,7 +289,7 @@ fn join(fi: i64) {
         latest[v] = dval.len as! u32; define(value, before);
     }
     for i in f.nr {
-        if tys[(f.results as i64) + i] == V128 { let lo = result_phi(b, first, i, 1); let hi = result_phi(b, first, i, 2); st.push(pair(lo, hi) as! u32); }
+        if tys[(f.results as i64) + i] == V128 && !whole { let lo = result_phi(b, first, i, 1); let hi = result_phi(b, first, i, 2); st.push(pair(lo, hi) as! u32); }
         else { st.push(result_phi(b, first, i, 0) as! u32); }
     }
 }
@@ -350,30 +351,59 @@ fn cache_store(address: i64, offset: i64, bytes: i64) {
 }
 
 fn safe(v: i64) -> bool {
-    if ins[v].bits <= SAFE_BITS { return true; }
+    if ins[v].bits <= safe_bits { return true; }
     let lo, hi = span(v, 3);
-    return lo >= 0 && hi < (1 << SAFE_BITS);
+    return lo >= 0 && hi < (1 << safe_bits);
 }
 fn check_address(v: i64) {
     if safe(v) { return; }
     let _ = effect(CHECK, 0, 0, v, 0, 0, 0);
-    note(v, cur, 0, LIMIT);
+    note(v, cur, 0, limit);
     if ins[v].op == 0x7c && is_const(ins[v].b) {
         let c = ins[ins[v].b].imm;
-        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, LIMIT - c); }
+        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, limit - c); }
     }
 }
 fn was_checked(v: i64) -> bool {
     var f: i64 = fact_of[v];
-    while f != 0 { if facts[f].lo == 0 && facts[f].hi == LIMIT { return true; } f = facts[f].next; }
+    while f != 0 { if facts[f].lo == 0 && facts[f].hi == limit { return true; } f = facts[f].next; }
     return false;
+}
+// Which memory the instruction here uses: 0 the guest's own, others the host's.
+var which: i64 = 0;
+fn memarg() -> i64 { which = if u() >= 64 { u() } else { 0 }; return u64_leb(); }
+// Where a memory of the host is, counted from the guest's, and its length. Both
+// stay the same while the guest runs.
+fn view(k: i64, i: i64) -> i64 { return gvn_find(GGET, I64, if i == 0 { 64 } else { 33 }, 0, 0, 0, cell(views[k - 1].cell + i)); }
+fn unsigned(v: i64) -> i64 { return if ins[v].ty == I32 { convert(0xad, v) } else { v }; }
+fn view_address(value: i64, offset: i64, bytes: i64) -> Place {
+    let v = unsigned(value);
+    let _ = effect(CHECK, 0, 0, arith(3, true, v, num(offset + bytes)), view(which, 1), 0, 0);
+    let far = offset >= 0x7fffff00;
+    let base = arith(3, true, v, view(which, 0));
+    let at = if far { arith(3, true, base, num(offset)) } else { base };
+    return Place { base: at, index: 0, imm: if far { 0 } else { offset }, key: at, offset: if far { 0 } else { offset } };
+}
+// The real place of n bytes of a memory, for a copy between memories.
+fn view_part(k: i64, value: i64, n: i64) -> i64 {
+    let v = unsigned(value);
+    let end = if k > 0 { view(k, 1) } else { arith(13, true, unsigned(memory_size()), num(mem_shift)) };
+    if k == 0 && mem64 { let _ = effect(CHECK, 0, 0, v, end, 0, 0); }
+    let _ = effect(CHECK, 0, 0, arith(3, true, v, n), end, 0, 0);
+    return if k > 0 { arith(3, true, v, view(k, 0)) } else { v };
+}
+fn memory_size() -> i64 {
+    var x: i64 = dval[latest[nvars - 1]];
+    if x == 0 { x = effect(MEMSIZE, if mem64 { I64 } else { I32 }, 64 - mem_shift, 0, 0, 0, 0); set_var(nvars - 1, x); }
+    return x;
 }
 // The memory operand base + index * 2^scale + offset. A base of 0 is the start
 // of the memory, others are HOST values if there is an index.
 struct Place { base: i64, index: i64, imm: i64, key: i64, offset: i64 }
 // Sums are for the instruction to make, but not where they could wrap around.
 // Makes sure that the address is one that faults if it is outside of the memory.
-fn address(value: i64, offset: i64) -> Place {
+fn address(value: i64, offset: i64, bytes: i64) -> Place {
+    if which > 0 { return view_address(value, offset, bytes); }
     var v = value; var off = offset;
     while ins[v].op == 0x7c && is_const(ins[v].b) {
         let c = ins[ins[v].b].imm;
@@ -408,17 +438,17 @@ fn address(value: i64, offset: i64) -> Place {
     return Place { base: base, index: index, imm: (off & 0xffffffff) | (scale << 40), key: v, offset: off };
 }
 fn load(op: i64, value: i64, offset: i64) -> i64 {
-    let a = address(value, offset);
+    let ty, bytes, bits = load_type(op);
+    let a = address(value, offset, bytes);
     let hit = cache_find(a.key, a.offset, op);
     if hit != 0 { return hit; }
-    let ty, _, bits = load_type(op);
     let r = effect(op, ty, bits, a.base, 0, a.index, a.imm);
     cache_put(a.key, a.offset, op, r);
     return r;
 }
 fn store(op: i64, value: i64, offset: i64, what: i64) {
-    let a = address(value, offset);
     let n = store_bytes(op);
+    let a = address(value, offset, n);
     var x = what;
     if n < 8 && op != 0x38 {
         while true {
@@ -433,7 +463,7 @@ fn store(op: i64, value: i64, offset: i64, what: i64) {
     }
     let _ = effect(op, 0, 0, a.base, x, a.index, a.imm);
     cache_store(a.key, a.offset, n);
-    let full: i64 = if op == 0x36 { 0x28 } else if op == 0x37 { 0x29 } else if op == 0x38 { 0x2a } else if op == 0x39 { 0x2b }
+    let full: i64 = if op == 0x36 { 0x28 } else if op == 0x37 { 0x29 } else if op == 0x38 { 0x2a } else if op == 0x39 { 0x2b } else if op == STORE16 { LOAD16 }
         else if (op == 0x3a || op == 0x3c) && ins[what].bits <= 8 { op - 0x3a + 0x2d - (if op == 0x3c { -2 } else { 0 }) }
         else { 0 };
     if full != 0 { cache_put(a.key, a.offset, full, what); }
@@ -467,6 +497,16 @@ fn flat_count(from: i64, n: i64) -> i64 {
     return k;
 }
 fn get_cell(k: i64, ty: i64) -> i64 { return effect(GGET, ty, if ty == I32 { 32 } else { 64 }, 0, 0, 0, cell(k)); }
+fn global_get(g: i64) -> i64 {
+    var x: i64 = dval[latest[nlocals + g]];
+    if x == 0 {
+        let ty = globals[g].ty;
+        x = effect(GGET, ty, if ty == I32 { 32 } else { 64 }, 0, 0, 0, g);
+        set_var(nlocals + g, x);
+    }
+    return x;
+}
+fn global_set(g: i64, x: i64) { let _ = effect(GSET, 0, 0, x, 0, 0, g); set_var(nlocals + g, x); }
 fn thrown_edge() -> i64 {
     let id = new_edge(cur);
     let t .= tries[tries.len - 1];
@@ -536,7 +576,7 @@ fn call_of(func: i64, ty: i64) -> i64 {
     let start = args.len;
     for i in t.np {
         let x = st[st.len - t.np + i];
-        if ins[x].op == PAIR { args.push(ins[x].a); args.push(ins[x].b); } else { args.push(x); }
+        if ins[x].ty == V128 { args.push(half(x, 0) as! u32); args.push(half(x, 1) as! u32); } else { args.push(x); }
     }
     st.resize(st.len - t.np, 0);
     let n = args.len - start;
@@ -558,7 +598,7 @@ fn call(func: i64, ty: i64, caught: bool) {
             let r: i64 = tys[t.results + i];
             let a = effect(RESULT, if r == V128 { I64 } else { r }, if r == I32 { 32 } else { 64 }, 0, 0, 0, k);
             k += 1;
-            if r == V128 { let b = effect(RESULT, I64, 64, 0, 0, 0, k); k += 1; push(pair(a, b)); } else { push(a); }
+            if r == V128 { let b = effect(RESULT, I64, 64, 0, 0, 0, k); k += 1; push(both_halves(a, b)); } else { push(a); }
         }
     }
     cache_mask = 0;
@@ -580,7 +620,7 @@ fn ret() {
     let start = args.len;
     for i in nr {
         let x = st[st.len - nr + i];
-        if ins[x].op == PAIR { args.push(ins[x].a); args.push(ins[x].b); } else { args.push(x); }
+        if ins[x].ty == V128 { args.push(half(x, 0) as! u32); args.push(half(x, 1) as! u32); } else { args.push(x); }
     }
     for i in start..args.len { use(args[i]); }
     end_block(RET, 0, start, args.len - start);
@@ -643,6 +683,8 @@ fn branch_table() {
         } else { args[list + i] = label_edge(f, from) as! u32; }
     }
     cur = from;
+    let lo, hi = span(v, 3);
+    blocks[cur].within = lo >= 0 && hi <= n; // no need to test the number
     end_block(SWITCH, v, list, n + 1);
     alive = false;
 }
@@ -816,86 +858,100 @@ fn skip_dead() {
 
 fn local_get(x: i64) {
     let v: i64 = local_var[x];
-    if local_ty[x] == V128 { push(pair(get_var(v), get_var(v + 1))); } else { push(get_var(v)); }
+    if local_ty[x] == V128 && !whole { push(pair(get_var(v), get_var(v + 1))); } else { push(get_var(v)); }
 }
 fn local_set(x: i64, value: i64) {
     let v: i64 = local_var[x];
-    if local_ty[x] == V128 { set_var(v, ins[value].a); set_var(v + 1, ins[value].b); } else { set_var(v, value); }
+    if local_ty[x] == V128 && !whole { set_var(v, ins[value].a); set_var(v + 1, ins[value].b); } else { set_var(v, value); }
 }
 fn add_local(ty: i64) {
     local_var.push(var_ty.len as! u32); local_ty.push(ty as! u8);
-    if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push(ty as! u8); }
+    if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push((if ty == REF { I64 } else { ty }) as! u8); }
 }
-// What a vector instruction does with one half of its operands.
-recursive fn lane_op(op: i64, a: i64, b: i64) -> i64 {
-    if op >= 78 && op <= 81 { return arith(if op < 80 { 10 } else { op - 69 }, true, a, if op == 79 { invert(b) } else { b }); }
-    if op == 57 || op == 63 { return if op == 57 { lane_op(59, b, a) } else { invert(lane_op(59, b, a)) }; }
-    if op == 58 || op == 60 { return invert(if op == 58 { lane_op(62, b, a) } else { lane_op(62, a, b) }); }
-    if op == 56 || op == 61 { return invert(lane_op(if op == 56 { 55 } else { 59 }, a, b)); }
-    if op == 64 { return lane_op(62, b, a); }
-    let r = gvn_find(LANES, I64, 64, a, b, 0, lanes(op));
-    // a <= b if a is the smaller one
-    return if op == 62 { gvn_find(LANES, I64, 64, r, a, 0, lanes(55)) } else { r };
+fn half(v: i64, k: i64) -> i64 {
+    if ins[v].op != LOAD16 { return half_of(v, k); }
+    // Only that half, if the memory is still the same.
+    var m = cache_mask;
+    while m != 0 {
+        let c = cache[ctz(m as! u64)];
+        m &= m - 1;
+        if c.op != LOAD16 || c.value != v { continue; }
+        let hit = cache_find(c.address, c.offset + k * 8, 0x29);
+        if hit != 0 { return hit; }
+        let r = effect(0x29, I64, 64, ins[v].a, 0, ins[v].c, ins[v].imm + k * 8);
+        cache_put(c.address, c.offset + k * 8, 0x29, r);
+        return r;
+    }
+    return half_of(v, k);
 }
-fn invert(v: i64) -> i64 { return arith(12, true, v, iconst(I64, -1)); }
-// The bits of a lane in the low end of an i64, and back.
-fn lane_bits(v: i64, ty: i64) -> i64 {
-    if ty == I64 { return v; }
-    if ty == F64 { return convert(0xbd, v); }
-    return convert(0xad, if ty == F32 { convert(0xbc, v) } else { v });
+fn both_halves(lo: i64, hi: i64) -> i64 { return if whole { joined(lo, hi) } else { pair(lo, hi) }; }
+fn memory_lane(op: i64) {
+    let code: i64[4] = [0x31, 0x33, 0x35, 0x29]; let into: i64[4] = [0x3c, 0x3d, 0x3e, 0x37];
+    let off = memarg();
+    if op == 0 {
+        let a = pop();
+        if whole { push(load(LOAD16, a, off)); } else { let lo = load(0x29, a, off); push(pair(lo, load(0x29, a, off + 8))); }
+        return;
+    }
+    if op == 11 {
+        let v = pop(); let a = pop();
+        if whole { store(STORE16, a, off, v); } else { store(0x37, a, off, ins[v].a); store(0x37, a, off + 8, ins[v].b); }
+        return;
+    }
+    if op <= 6 { push(extended([0, 135, 137, 167, 169, 199, 201][op], load(0x2b, pop(), off), false)); return; }
+    if op <= 10 { let k = op - 7; push(same_lanes(8 << k, load([0x31, 0x33, 0x2a, 0x2b][k], pop(), off))); return; }
+    if op >= 92 { push(both_halves(load(code[op - 90], pop(), off), num(0))); return; }
+    let k = (op - 84) % 4; let at = byte();
+    let v = pop(); let a = pop();
+    if op < 88 { push(set_lane(v, 8 << k, at, load(code[k], a, off))); }
+    else { store(into[k], a, off, if k == 3 { half(v, at) } else { get_lane(v, I32, 8 << k, at) }); }
 }
-fn lane_value(v: i64, ty: i64) -> i64 {
-    if ty == I64 { return v; }
-    if ty == F64 { return convert(0xbf, v); }
-    let low = convert(0xa7, v);
-    return if ty == F32 { convert(0xbe, low) } else { low };
-}
-fn shifted(v: i64, by: i64) -> i64 { return arith(13, true, v, iconst(I64, by)); }
 fn vector() {
     let op = u();
-    if op == 0 { skip_leb(); let off = u64_leb(); let a = pop(); let lo = load(0x29, a, off); let hi = load(0x29, a, off + 8); push(pair(lo, hi)); }
-    else if op == 11 {
-        skip_leb(); let off = u64_leb();
-        let v = pop(); let a = pop();
-        store(0x37, a, off, ins[v].a); store(0x37, a, off + 8, ins[v].b);
-    }
-    else if op == 12 { let lo = fixed(8); let hi = fixed(8); push(pair(iconst(I64, lo), iconst(I64, hi))); }
-    else if splat_type(op) != 0 {
-        let ty = splat_type(op);
-        let x = lane_bits(pop(), ty);
-        let y = if ty == I32 || ty == F32 { arith(11, true, x, shifted(x, 32)) } else { x };
-        push(pair(y, y));
-    }
-    else if lane_type(op) != 0 {
-        let ty = lane_type(op);
-        let small = ty == I32 || ty == F32;
-        let lane = byte();
-        let x = if (op & 1) == 0 { lane_bits(pop(), ty) } else { 0 };
+    if op <= 11 || (op >= 84 && op <= 93) { memory_lane(op); return; }
+    if op == 12 { let lo = fixed(8); let hi = fixed(8); push(if whole { wide(lo, hi) } else { pair(num(lo), num(hi)) }); return; }
+    if op == 13 { let lo = fixed(8); let hi = fixed(8); let b = pop(); push(shuffled(pop(), b, lo, hi)); return; }
+    // An index of 16 or more gets its highest bit set.
+    if op == 14 { let which = lane(code(112), pop(), every(8, 0x70)); push(lane(0x20100, pop(), which)); return; }
+    let ty, bits = lane_type(min(op, 34));
+    if op <= 20 { let x = pop(); push(if whole { same_lanes(bits, x) } else { pair(x, x) }); return; }
+    if op <= 34 {
+        let at = byte();
+        if replaces(op) {
+            let x = pop(); let v = pop();
+            push(if whole { set_lane(v, bits, at, x) } else if at == 0 { pair(x, ins[v].b) } else { pair(ins[v].a, x) });
+            return;
+        }
         let v = pop();
-        let high = lane >= (if small { 2 } else { 1 }); // the half it is in, and where
-        let up = small && (lane & 1) != 0;
-        let half: i64 = if high { ins[v].b } else { ins[v].a };
-        if (op & 1) != 0 { push(lane_value(if up { arith(15, true, half, iconst(I64, 32)) } else { half }, ty)); return; }
-        let kept = if small { arith(10, true, half, iconst(I64, if up { 0xffffffff } else { (-1) << 32 })) } else { 0 };
-        let y = if small { arith(11, true, kept, if up { shifted(x, 32) } else { x }) } else { x };
-        push(if high { pair(ins[v].a, y) } else { pair(y, ins[v].b) });
+        let y = if ty == I64 { half(v, at) } else { get_lane(v, ty, bits, at) };
+        push(if op == 21 || op == 24 { convert(if bits == 8 { 0xc0 } else { 0xc1 }, y) } else { y });
+        return;
     }
-    else if op == 77 { let v = pop(); push(pair(invert(ins[v].a), invert(ins[v].b))); }
-    else if op == 82 {
-        let c = pop(); let b = pop(); let a = pop();
-        let lo = lane_op(81, lane_op(78, lane_op(81, ins[a].a, ins[b].a), ins[c].a), ins[b].a);
-        push(pair(lo, lane_op(81, lane_op(78, lane_op(81, ins[a].b, ins[b].b), ins[c].b), ins[b].b)));
+    let kind: i64 = KINDS[op];
+    if op == 82 { let c = pop(); let b = pop(); push(choice(pop(), b, c)); return; }
+    if kind == 'h' {
+        let k = (op - 107) / 32; let how = (op - 107) % 32;
+        let n = convert(0xad, arith(10, false, pop(), iconst(I32, (8 << k) - 1)));
+        push(if k == 0 { shift_bytes(how, pop(), n) } else { shift(k, how, pop(), n) });
+        return;
     }
-    else if op == 83 { let v = pop(); push(compare(2, true, arith(11, true, ins[v].a, ins[v].b), iconst(I64, 0))); }
-    else if op >= 171 && op <= 173 {
-        let n = convert(0xad, arith(10, false, pop(), iconst(I32, 31))); let v = pop();
-        push(pair(lane_op(op, ins[v].a, n), lane_op(op, ins[v].b, n)));
+    let b: i64 = if kind == 'b' { pop() } else { 0 };
+    let a = pop();
+    if op == 83 { push(compare(2, false, high_bits(simple(35, a, none()), 8), iconst(I32, 0xffff))); return; }
+    if kind == 't' {
+        let k = (op - 99) / 32;
+        // Either whether no lane is 0, or the highest bits.
+        push(if ((op - 99) & 31) == 0 { compare(0, false, high_bits(simple([35, 45, 55, 214][k], a, none()), 8), 0) } else { high_bits(a, 8 << k) });
+        return;
     }
-    else if (op >= 55 && op <= 64) || (op >= 78 && op <= 81) || lanes(op) != 0 {
-        let b = pop(); let a = pop();
-        push(pair(lane_op(op, ins[a].a, ins[b].a), lane_op(op, ins[a].b, ins[b].b)));
+    if op >= 135 && op <= 202 && ((op - 135) & 31) < 4 { push(extended(op, a, (op & 1) == 0)); return; }
+    if op >= 156 && op <= 223 && ((op - 156) & 31) < 4 {
+        let upper = (op & 1) != 0;
+        let x = extended(op - 21, a, upper); let y = extended(op - 21, b, upper);
+        push(if op < 160 { simple(149, x, y) } else if op < 192 { simple(181, x, y) } else if op < 222 { lane(0x20128, x, y) } else { times32(x, y) });
+        return;
     }
-    else { fail("unsupported vector instruction", op); }
+    push(simple(op, a, b));
 }
 fn misc() {
     let op = u();
@@ -907,9 +963,15 @@ fn misc() {
     if op == 9 { let _ = effect(GSET, 0, 0, iconst(I32, 0), 0, 0, cell(segment_cell + u())); return; }
     if op == 8 || op == 10 || op == 11 {
         let segment = if op == 8 { u() } else { 0 };
-        skip_leb();
-        if op == 10 { skip_leb(); }
+        let to = u(); let from = if op == 10 { u() } else { 0 };
         let n = pop(); let s = pop(); let d = pop();
+        if to + from > 0 {
+            let all = unsigned(n);
+            let source = if op == 10 { view_part(from, s, all) } else { s };
+            let _ = effect(if op == 10 { COPY } else { FILL }, 0, 0, view_part(to, d, all), source, all, 1);
+            cache_mask = 0;
+            return;
+        }
         check_address(d);
         if op == 10 { check_address(s); }
         check_address(n);
@@ -924,7 +986,7 @@ fn build(func: i64) {
     let t = types[funcs[func]];
     let b = bodies[func - imports.len];
     p = b.start;
-    ins.clear(); uses.clear(); blocks.clear(); edges.clear(); loops.clear(); phi_ops.clear(); args.clear(); doms.clear();
+    ins.clear(); twos.clear(); twos.push(0); twos.push(0); uses.clear(); blocks.clear(); edges.clear(); loops.clear(); phi_ops.clear(); args.clear(); doms.clear();
     fact_block.clear(); fact_true.clear(); fact_of.clear(); facts.clear(); facts.push(Fact { bb: 0, next: 0, lo: 0, hi: 0 });
     st.clear(); local_var.clear(); local_ty.clear(); var_ty.clear();
     latest.clear(); dval.clear(); back_to.clear(); lazies.clear(); pends.clear();
@@ -935,7 +997,7 @@ fn build(func: i64) {
     edges.push(Edge { from: 0, time: 0, args: 0, mask: 0, seq: 0 });
     loops.push(Loop { header: 0, pre: 0, parent: 0, depth: 0 });
     pends.push(Pend { phi: 0, variable: 0, start: 0, next: 0 });
-    for i in t.np { add_local(tys[t.params + i]); }
+    for i in t.np { add_local(strict[t.params + i]); }
     let np = var_ty.len;
     for _ in u() {
         let n = u(); let ty = val_type(byte());
@@ -953,6 +1015,14 @@ fn build(func: i64) {
             dval.push(x as! u32);
         } else { dval.push(iconst(var_ty[v], 0) as! u32); }
     }
+    if whole {
+        for ty, i in local_ty {
+            if ty != V128 { continue; }
+            let v: i64 = local_var[i];
+            var_ty[v] = V128 as! u8;
+            dval[v] = joined(dval[v], dval[v + 1]) as! u32;
+        }
+    }
     for g in globals {
         if !g.mutable && g.ty != V128 { dval.push(iconst(g.ty, g.value) as! u32); } else { dval.push(0); }
     }
@@ -969,8 +1039,8 @@ fn build(func: i64) {
         else if op == 0x22 { local_set(u(), st[st.len - 1]); }
         else if op == 0x41 { push(iconst(I32, sleb(32))); }
         else if op == 0x42 { push(iconst(I64, sleb(64))); }
-        else if op >= 0x28 && op <= 0x35 { skip_leb(); let off = u64_leb(); push(load(op, pop(), off)); }
-        else if op >= 0x36 && op <= 0x3e { skip_leb(); let off = u64_leb(); let v = pop(); store(op, pop(), off, v); }
+        else if op >= 0x28 && op <= 0x35 { let off = memarg(); push(load(op, pop(), off)); }
+        else if op >= 0x36 && op <= 0x3e { let off = memarg(); let v = pop(); store(op, pop(), off, v); }
         else if op >= 0x45 && op <= 0x5a {
             let wide = op >= 0x50;
             let k = op - (if wide { 0x50 } else { 0x45 });
@@ -1009,23 +1079,29 @@ fn build(func: i64) {
             for _ in u() { if byte() == 0 { skip_leb(); } skip_leb(); }
         }
         else if op == 0x23 {
-            let g = u();
-            let v = nlocals + g;
-            var x: i64 = dval[latest[v]];
-            if x == 0 {
-                let ty = globals[g].ty;
-                if ty == V128 { fail("a global is a v128"); }
-                x = effect(GGET, ty, if ty == I32 { 32 } else { 64 }, 0, 0, 0, g);
-                set_var(v, x);
-            }
-            push(x);
+            let g: i64 = global_at[u()];
+            push(if globals[g].wide { both_halves(global_get(g), global_get(g + 1)) } else { global_get(g) });
         }
-        else if op == 0x24 { let g = u(); let x = pop(); let _ = effect(GSET, 0, 0, x, 0, 0, g); set_var(nlocals + g, x); }
+        else if op == 0x24 {
+            let g: i64 = global_at[u()]; let x = pop();
+            if globals[g].wide { global_set(g, half(x, 0)); global_set(g + 1, half(x, 1)); } else { global_set(g, x); }
+        }
+        else if op == 0x25 || op == 0x26 {
+            let t = lists[u()];
+            let v = if op == 0x26 { pop() } else { 0 }; let i = pop();
+            var x: i64 = 0;
+            if is_const(i) && ins[i].imm < t.size {
+                if op == 0x25 { x = get_cell(t.cell + ins[i].imm, I64); }
+                else { let _ = effect(GSET, 0, 0, v, 0, 0, cell(t.cell + ins[i].imm)); }
+            }
+            else { x = effect(if op == 0x25 { TGET } else { TSET }, I64, 64, i, v, 0, cell(t.cell) | (t.size << 32)); }
+            if op == 0x25 { push(x); }
+        }
+        else if op == 0xd0 { skip_leb(); push(iconst(I64, 0)); }
+        else if op == 0xd1 { push(compare(0, true, pop(), 0)); }
         else if op == 0x3f {
-            skip_leb();
-            var x: i64 = dval[latest[nvars - 1]];
-            if x == 0 { x = effect(MEMSIZE, if mem64 { I64 } else { I32 }, 64 - mem_shift, 0, 0, 0, 0); set_var(nvars - 1, x); }
-            push(x);
+            let k = u();
+            push(if k > 0 { convert(0xa7, arith(15, true, view(k, 1), num(16))) } else { memory_size() });
         }
         else if op == 0x40 {
             skip_leb();

@@ -19,7 +19,7 @@ const SHARED: i64 = 1024;
 struct Segment { address: i64, start: i64, len: i64, size: i64, flags: i64 }
 var segments: Segment[>..] = [];
 var fn_at: u32[FN_CAP] = [0; FN_CAP]; // where a function is in the file
-var rt_at: i64[5] = [0; 5];
+var rt_at: i64[7] = [0; 7];
 let RUNTIME = embed_file("host.bin");
 
 fn back(c: i64, to: i64) {
@@ -27,7 +27,6 @@ fn back(c: i64, to: i64) {
     e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 1); e(((to - at - 1) as! u64) & 255, 1);
 }
 fn call_at(to: i64) { e(0xe8, 1); e32(to - at - 4); }
-fn lea_at(r: i64) -> i64 { head(1, 0x8d, r, 0, 0); e((((r & 7) << 3) | 5) as! u64, 1); e(0, 4); return at; }
 fn point(from: i64, to: i64) { patch32(from - 4, to - from); }
 fn ld(r: i64, base: i64, disp: i64) { m_at(base, disp); rm(1, 0x8b, r); }
 fn alu(k: i64, d: i64, s: i64) { rr(1, (k << 3) | 3, d, s); }
@@ -38,8 +37,9 @@ fn grow_stub() {
     // Pages in RAX. Returns the old size, or -1 of the size of an address.
     let failed: i64 = if mem64 { -1 } else { 0xffffffff };
     for r in [7, 6, 2, 8, 9, 10, 11] { push_r(r); }
-    ld(RDX, R15, MEMORY_SIZE);
-    mov_ri(RCX, mem_max); alu(5, RCX, RDX);
+    ld(RDX, ctx, MEMORY_SIZE);
+    if library { ld(RCX, ctx, GROWS); } else { mov_ri(RCX, mem_max); }
+    alu(5, RCX, RDX);
     alu(7, RAX, RCX);
     let some = short(BE);
     mov_ri(RAX, failed);
@@ -50,7 +50,7 @@ fn grow_stub() {
     push_r(RAX); push_r(RDX);
     mov_rr(1, RDI, RDX); rr(1, 0xc1, 4, RDI); e(mem_shift as! u64, 1); alu(0, RDI, R15);
     mov_rr(1, RSI, RAX); rr(1, 0xc1, 4, RSI); e(mem_shift as! u64, 1);
-    mov_ri(RDX, 3); mov_ri(R10, 0x104022); mov_ri(R8, -1); mov_ri(R9, 0); mov_ri(RAX, 9);
+    mov_ri(RDX, 3); mov_ri(R10, if library { 0x4032 } else { 0x104022 }); mov_ri(R8, -1); mov_ri(R9, 0); mov_ri(RAX, 9);
     syscall();
     pop_r(RDX); pop_r(RCX);
     rr(1, 0x85, RAX, RAX);
@@ -58,7 +58,7 @@ fn grow_stub() {
     mov_ri(RAX, failed);
     let end2 = short(-1);
     land(ok);
-    m_at(R15, MEMORY_SIZE); rm(1, 0x01, RCX);
+    m_at(ctx, MEMORY_SIZE); rm(1, 0x01, RCX);
     land(none);
     mov_rr(1, RAX, RDX);
     land(end); land(end2);
@@ -67,7 +67,7 @@ fn grow_stub() {
 }
 // The RCX bytes at the address in r are in memory. Makes r a real address.
 fn in_memory(r: i64) {
-    ld(RAX, R15, MEMORY_SIZE); rr(1, 0xc1, 4, RAX); e(mem_shift as! u64, 1);
+    ld(RAX, ctx, MEMORY_SIZE); rr(1, 0xc1, 4, RAX); e(mem_shift as! u64, 1);
     alu(5, RAX, r);
     let past = short(B);
     alu(7, RAX, RCX);
@@ -100,7 +100,7 @@ fn two_parts(n: i64, copy: bool) {
 // The source or byte is in RAX, the size in RCX and the destination just below
 // the return address. No register but those changes. Up to 64 bytes, an address
 // that is outside of the memory faults by itself.
-fn block_stub(copy: bool, inside: bool = true) {
+fn block_stub(copy: bool, inside: bool = true, checked: bool = true) {
     if !copy { rr(0, 0x1b6, RAX, RAX); vrr(1, 1, 0, 0x6e, 14, 0, RAX); vrr(2, 5, 0, 0x78, 14, 0, 14); }
     alu_ri(1, 7, RCX, 16);
     let more = far(A);
@@ -120,15 +120,15 @@ fn block_stub(copy: bool, inside: bool = true) {
     push_r(RDI); push_r(RSI); push_r(RDX);
     vrr(1, 1, 1, 0x7e, 15, 0, RDI);
     mov_rr(1, RSI, RAX);
-    alu(5, RDI, R15); in_memory(RDI);
+    if checked { alu(5, RDI, R15); in_memory(RDI); }
     if copy && inside { alu(5, RSI, R15); in_memory(RSI); }
     rr(1, 0x85, RCX, RCX);
     let some = short(NZ);
     block_end();
     land(some);
 }
-fn copy_stub(inside: bool) {
-    block_stub(true, inside);
+fn copy_stub(inside: bool, checked: bool = true) {
+    block_stub(true, inside, checked);
     mov_rr(1, RAX, RDI); alu(5, RAX, RSI); alu(7, RAX, RCX);
     let backward = short(B);
     alu_ri(1, 7, RCX, 2048);
@@ -152,8 +152,8 @@ fn copy_stub(inside: bool) {
     m_at(RDI, 0); wide(false, 14);
     block_end();
 }
-fn fill_stub() {
-    block_stub(false);
+fn fill_stub(checked: bool = true) {
+    block_stub(false, true, checked);
     mov_rr(1, RAX, RSI);
     mov_ri(RDX, 0x0101010101010101); rr(1, 0xaf | E0F, RAX, RDX);
     alu_ri(1, 7, RCX, 1024);
@@ -173,7 +173,7 @@ fn fill_stub() {
     // A large part that becomes zero gets fresh pages from Linux, which cost
     // nothing until they are used. That happens for every large array.
     rr(1, 0x85, RAX, RAX); e(0x850f, 2); e32(slow - at - 4);
-    m_at(R15, SHARING); alu_mi(1, 7, 0); e(0x850f, 2); e32(slow - at - 4);
+    m_at(ctx, SHARING); alu_mi(1, 7, 0); e(0x850f, 2); e32(slow - at - 4);
     for r in [8, 9, 10, 11] { push_r(r); }
     mov_rr(1, RDX, RDI); alu(0, RDX, RCX); push_r(RDX);
     // up to the first page
@@ -216,15 +216,17 @@ fn table_stub() {
 }
 fn stubs() {
     for d in passive {
-        segment_at.push(CODE_BASE + at);
+        segment_at.push(at);
         copy_from(out[at..at + d.len], src[d.start..d.start + d.len]);
         at += d.len;
     }
-    for i in if passive.len > 0 { 5 } else { 4 } {
+    for i in rt_at.len {
+        if (i == RT_INIT && passive.len == 0) || (i > RT_INIT && views.len == 0) { continue; }
         while (at & 15) != 0 { e(0xcc, 1); }
         rt_at[i] = at;
         if i == RT_GROW { grow_stub(); } else if i == RT_COPY { copy_stub(true); }
-        else if i == RT_FILL { fill_stub(); } else if i == RT_INIT { copy_stub(false); } else { table_stub(); }
+        else if i == RT_FILL { fill_stub(); } else if i == RT_INIT { copy_stub(false); }
+        else if i == RT_COPY_RAW { copy_stub(false, false); } else if i == RT_FILL_RAW { fill_stub(false); } else { table_stub(); }
     }
 }
 
@@ -242,6 +244,9 @@ fn primitive(name: const u8[:]) -> bool {
     else if name == "get" || name == "host_load64" { ld(RDI, RDI, 0); }
     else if name == "put" || name == "host_store64" { m_at(RDI, 0); rm(1, 0x89, RSI); }
     else if name == "get8" { m_at(RDI, 0); rm(0, 0x1b6, RDI); }
+    else if name == "store8" { m_at(RDI, 0); rm(0, 0x88 | BYTE, RSI); }
+    else if name == "store32" { m_at(RDI, 0); rm(0, 0x89, RSI); }
+    else if name == "call_code" { mov_rr(1, RAX, RDI); mov_rr(1, RDI, RSI); mov_rr(1, RSI, RDX); mov_rr(1, RDX, R8); rr(0, 0xff, 2, RAX); }
     else if name == "move" || name == "host_copy" { mov_rr(1, RCX, RDX); e(0xa4f3, 2); }
     else if name == "cas" || name == "host_cas32" { mov_rr(0, RAX, RSI); e(0xf0, 1); m_at(RDI, 0); rm(0, 0xb1 | E0F, RDX); mov_rr(0, RDI, RAX); }
     else if name == "call_guest" {
@@ -388,6 +393,9 @@ fn copy_runtime() {
         if mine < 0 || mine != have && mine != (have & -4) && !packed(have, i) { name.append(" is not supported as an import with these types"); fail(name); }
         want(entries[to].piece);
     }
+    copy_pieces();
+}
+fn copy_pieces() {
     var k: i64 = 0;
     while k < wanted.len {
         let x = pieces[wanted[k]]; let next = pieces[wanted[k] + 1];

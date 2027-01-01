@@ -5,19 +5,14 @@
 // and variables that the options in front of its arguments allow.
 import std;
 import decimal;
+import library;
 
 const BASE: i64 = 1 << 42;
 const MOST: i64 = 1 << 42; // what lies past the memory's end faults
 
 // Primitives, a few instructions each (elf.goose).
-extern fn sys(n: i64, a: i64, b: i64 = 0, c: i64 = 0, d: i64 = 0, e: i64 = 0, f: i64 = 0) -> i64;
 extern fn here(x: const u8[:]) -> i64; // the address of our own data
 extern fn own_base() -> i64;
-extern fn get(address: i64) -> i64;
-extern fn get8(address: i64) -> i64;
-extern fn put(address: i64, v: i64);
-extern fn move(to: i64, from: i64, n: i64);
-extern fn cas(address: i64, old: i64, new: i64) -> i64;
 extern fn call_guest(f: i64, a: i64, b: i64) -> i64;
 extern fn bits_of(v: f64) -> u64 = "gs_f64_to_bits";
 extern fn f64_of(v: u64) -> f64 = "gs_f64_from_bits";
@@ -118,14 +113,6 @@ fn options() {
         if out { limit = number(next); }
     }
 }
-// Whether the division at an address has a divisor that isn't zero.
-fn overflows(at: i64, registers: i64) -> bool {
-    let rex = if get8(at) >> 4 == 4 { get8(at) } else { 0 };
-    let r = (get8(at + (if rex != 0 { 2 } else { 1 })) & 7) | ((rex & 1) << 3);
-    let places: u8[16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
-    let v = get(registers + places[r] * 8);
-    return (if (rex & 8) != 0 { v } else { v & 0xffffffff }) != 0;
-}
 export fn trap(signal: i64, address: i64, context: i64) {
     let registers = context + 40; let at = get(registers + 128);
     let kind = if signal == 5 { get8(at) } else { 0 };
@@ -133,6 +120,7 @@ export fn trap(signal: i64, address: i64, context: i64) {
     else if kind == 6 { show(2, "Trap: table out of bounds\n"); }
     else if kind == 8 { show(2, "Host: host failure\n"); }
     else if kind == 7 { show(2, "Trap: indirect call type mismatch\n"); }
+    else if kind == 14 { show(2, "Trap: integer overflow\n"); }
     else if signal == 5 { show(2, "Trap: invalid integer conversion\n"); }
     else if signal == 8 { show(2, if overflows(at, registers) { "Trap: integer overflow\n" } else { "Trap: integer divide by zero\n" }); }
     else if address < stack_low && address > stack_low - 65536 { show(2, "Trap: call stack exhausted\n"); }
@@ -434,7 +422,7 @@ fn whole_path(ptr: i64, n: i64, directory: bool) -> i64 {
         while i < n && get8(from + i) != '/' { if get8(from + i) == 0 { refuse(); } i += 1; }
         let size = i - start;
         if get8(from + start) == '.' && size == 1 { continue; }
-        if get8(from + start) == '.' && size == 2 && get8(from + start + 1) == '.' { return -1; }
+        if !trusted && size == 2 && get8(from + start) == '.' && get8(from + start + 1) == '.' { return -1; }
         if size > 255 || len + size + 1 >= 4096 { return -1; }
         if len > 1 { full[len] = '/'; len += 1; }
         move(here(full) + len, from + start, size);
@@ -474,6 +462,7 @@ fn open_parent(ptr: i64, n: i64, directory: bool, name: u8[256]&) -> i64 {
     if len <= 1 { return -1; }
     var from = len;
     while full[from - 1] != '/' { from -= 1; }
+    if len == from + 2 && full[from] == '.' && full[from + 1] == '.' { return -1; }
     copy_from(name[..len - from], full[from..len]);
     name[len - from] = 0;
     return open_full(max(from - 1, 1), 0x210000, 0);

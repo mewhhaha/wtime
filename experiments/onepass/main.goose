@@ -2,6 +2,7 @@
 //   onepass program.wasm -o program [--host HOST.wasm] [--trust] [--jobs N] [--time] [--map]
 // A program gets permissions from the options in front of its arguments, like
 // those of wtime-aot, or for a trusted one here.
+//   onepass program.wasm -o library.so --cdylib    a shared library instead
 //   onepass --runtime host.wasm -o host.bin    the runtime, which is built in
 import std;
 import os;
@@ -13,6 +14,7 @@ import build;
 import alloc;
 import emit;
 import elf;
+import shared;
 
 extern fn wt_fork() -> i64;
 extern fn wt_fork_wait(child: i64) -> i64;
@@ -55,7 +57,7 @@ fn link_calls(from: i64, to: i64, moved: i64) {
     while i < to {
         let pos = rel[i] - moved;
         let f: i64 = rel[i + 1];
-        patch32(pos, (if f >= RT { rt_at[f - RT] } else { fn_at[SHARED + f] as i64 }) - pos - 4);
+        patch32(pos, (if f >= RT_SEGMENT { segment_at[f - RT_SEGMENT] } else if f >= RT { rt_at[f - RT] } else { fn_at[SHARED + f] as i64 }) - pos - 4);
         i += 2;
     }
 }
@@ -106,7 +108,11 @@ fn compile_all(jobs: i64, own: bool, trust: bool, module: const u8[:]) -> i64 {
         for c, k in chunks { for q in results[SHARED + 2 + k * 2] / 2 { use_import(rel[c.rel + q * 2 + 1]); } }
         for f in table { use_import(f as i64 - 1); }
         use_import(start_fn);
+        if library { for x in exports { if x.kind == 0 { use_import(x.index); } } }
         read_runtime(RUNTIME, "", HOST_BASE);
+    }
+    if library { library_code(); }
+    else if !own {
         if module.len > 0 {
             if mem_shift != 16 { fail("a host module needs a program with pages of 64 KiB"); }
             read_runtime(module, "env_", USER_BASE);
@@ -170,6 +176,13 @@ fn compile_host(path: const u8[:], to: u8[>..]&) {
     results[SHARED] = 0;
 }
 
+fn finish(start: i64, code_end: i64, module: const u8[:]) {
+    runtime_segments(RUNTIME, segments_at[0]);
+    if module.len > 0 { runtime_segments(module, segments_at[1]); }
+    image(BASE);
+    write_headers(start, code_end);
+}
+
 fn main() {
     var input: u8[>..] = []; var output: u8[>..] = []; var host: u8[>..] = []; var module: u8[>..] = [];
     var jobs: i64 = 0; var own = false; var times = false; var map = false; var trust = false;
@@ -185,13 +198,14 @@ fn main() {
             arg(i, n); i += 1;
             for c in n { jobs = jobs * 10 + c - 48; }
         }
+        else if a == "--cdylib" { library = true; }
         else if a == "--trust" { trust = true; }
         else if a == "--runtime" { own = true; }
         else if a == "--time" { times = true; }
         else if a == "--map" { map = true; }
         else { input.append(a); }
     }
-    if input.len == 0 || output.len == 0 { fail("usage: onepass program.wasm -o program [--host HOST.wasm] [--trust] [--jobs N] [--time] [--map]"); }
+    if input.len == 0 || output.len == 0 { fail("usage: onepass program.wasm -o program [--host HOST.wasm] [--cdylib] [--trust] [--jobs N] [--time] [--map]"); }
     let t0 = clock_ns();
     if own {
         compile_runtime(input, HOST_BASE);
@@ -202,6 +216,7 @@ fn main() {
     if !read_file(input, src) { fail("can't read the input"); }
     read_module();
     init_sigs();
+    if library { library_setup(); }
     let t1 = clock_ns();
     if jobs == 0 { jobs = if src.len < 32768 { 1 } else { 4 }; }
     if jobs > 1 && host.len == 0 { share_memory(); }
@@ -217,10 +232,7 @@ fn main() {
         patch32(table_at + k * 8 + 4, canon[funcs[g]]);
     }
     let code_end = at;
-    runtime_segments(RUNTIME, segments_at[0]);
-    if module.len > 0 { runtime_segments(module, segments_at[1]); }
-    image(BASE);
-    write_headers(start, code_end);
+    if library { library_file(); } else { finish(start, code_end, module); }
     if !write_file(output, out[..at]) { fail("can't write the output"); }
     if map { for i in funcs.len { print(i, " ", CODE_BASE + fn_at[SHARED + i]); } }
     if times {
