@@ -686,12 +686,15 @@ fn call(func: i64, ty: i64, caught: bool) {
     let t = types[ty];
     if ins[id].ty != 0 { push(id); }
     else {
-        var k: i64 = 0;
+        // All of them are taken before one is used: they follow the call.
+        let first = ins.len;
         for i in t.nr {
             let r: i64 = tys[t.results + i];
-            let a = effect(RESULT, if r == V128 { I64 } else { r }, if r == I32 { 32 } else { 64 }, 0, 0, 0, k);
-            k += 1;
-            if r == V128 { let b = effect(RESULT, I64, 64, 0, 0, 0, k); k += 1; push(both_halves(a, b)); } else { push(a); }
+            for _ in if r == V128 { 2 } else { 1 } { let _ = effect(RESULT, if r == V128 { I64 } else { r }, if r == I32 { 32 } else { 64 }, 0, 0, 0, ins.len - first); }
+        }
+        var k = first;
+        for i in t.nr {
+            if tys[t.results + i] == V128 { push(both_halves(k, k + 1)); k += 2; } else { push(k); k += 1; }
         }
     }
     cache_mask = 0;

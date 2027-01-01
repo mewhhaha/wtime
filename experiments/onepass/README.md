@@ -186,6 +186,8 @@ a few percent of 1 says little.
   with many addresses that lie a constant apart, and 700 that put numbers together
   from bytes, choose values and step through arrays of records. Such programs found several wrong results on the way. Each new kind
   found faults that the older ones had missed, so a few are likely to be left.
+  wtime's own `check_x64_signatures.py` (`--kind signatures`) found the latest: results that
+  follow a vector in a function with several results. 540 of its programs agree now.
   One of them found a fault in wtime: exceptions behind a tail call out of a `try_table`.
 - 57,000 damaged modules: onepass accepts only what V8 accepts too, except for
   three that ask for more memory than V8 allows, and it never crashed.
