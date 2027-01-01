@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.64] - 2027-01-01
+
 ### Changed
 
 - x64 functions with exception handlers, throws or tail calls no longer save
