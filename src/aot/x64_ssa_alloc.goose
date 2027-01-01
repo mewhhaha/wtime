@@ -619,11 +619,12 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
     }
     if ssa_immediate(s, x.b, !w32) {
         let inner = s.values[x.a];
-        if k == 0 && inner.op == x.op && !ssa_is_const(s, inner.b) && !ssa_is_const(s, inner.a) && !s.values[inner.b].folded && ssa_absorb(s, b, x.a) {
+        let sub_ok = k == 1 && inner.op == base && (w32 || ssa_signed(true, s.values[x.b].imm) != -2147483648);
+        if (k == 0 && inner.op == x.op || sub_ok) && !ssa_is_const(s, inner.b) && !ssa_is_const(s, inner.a) && !s.values[inner.b].folded && !s.values[inner.a].folded && ssa_absorb(s, b, x.a) {
             s.values[v].op = SO_LEA;
             s.values[v].a = inner.a;
             s.values[v].c = if w32 { 1 } else { 0 };
-            s.values[v].imm = s.values[x.b].imm;
+            s.values[v].imm = if k == 0 { s.values[x.b].imm } else { (0 as u64) - s.values[x.b].imm };
             s.values[v].b = inner.b;
             s.values[v].scale = 0;
             ssa_lower_lea(s, b, v);
@@ -661,6 +662,19 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
                 ssa_lower_lea(s, b, v);
                 return;
             }
+            let inner = s.values[i];
+            let add_imm = inner.op == base;
+            let sub_imm = inner.op == base + 1 && ssa_immediate(s, inner.b, !w32) && (w32 || ssa_signed(true, s.values[inner.b].imm) != -2147483648);
+            if (add_imm && ssa_immediate(s, inner.b, !w32) || sub_imm) && !ssa_is_const(s, inner.a) && !s.values[inner.a].folded && !s.values[o].folded && ssa_absorb(s, b, i) {
+                s.values[v].op = SO_LEA;
+                s.values[v].c = if w32 { 1 } else { 0 };
+                s.values[v].imm = if add_imm { s.values[inner.b].imm } else { (0 as u64) - s.values[inner.b].imm };
+                s.values[v].a = o as! i32;
+                s.values[v].b = inner.a;
+                s.values[v].scale = 0;
+                ssa_lower_lea(s, b, v);
+                return;
+            }
         }
     }
     if ssa_is_load(s, p, !w32) && !ssa_is_load(s, q, !w32) && k != 1 { let t = p; p = q; q = t; }
@@ -689,7 +703,39 @@ fn ssa_lower_borrow(s: Ssa&, b: i64, v: i64, w32: bool) -> bool {
         let p = if side == 0 { x.a } else { x.b };
         let y = s.values[q];
         if y.op != (if w32 { 0x76 } else { 0x88 }) || !ssa_is_const(s, y.b) || s.values[y.b].imm != (if w32 { 31 } else { 63 })
-            || ssa_is_const(s, y.a) || ssa_is_const(s, p) || !ssa_absorb(s, b, q) { continue; }
+            || ssa_is_const(s, y.a) || ssa_is_const(s, p) || !ssa_absorb(s, b, q) {
+            // Fold `t + (t == 0)` where `t = x + 1` (non-zero wrapping counter) into `add d, 1; adc d, 0`.
+            if adds && w32 && y.op == 0x46 && y.uses == 1 && y.bb == b && !y.folded
+                && ((y.a == p && ssa_is_const(s, y.b) && s.values[y.b].imm == 0)
+                    || (y.b == p && ssa_is_const(s, y.a) && s.values[y.a].imm == 0))
+                && s.ra_at[q] >= 0 && s.ra_code[s.ra_at[q]].op != 0 {
+                let pv = s.values[p];
+                if pv.op == 0x6A && pv.uses == 2 && pv.bb == b && !pv.folded
+                    && s.ra_at[p] >= 0 && s.ra_code[s.ra_at[p]].op == 0x6A {
+                    var orig: i64 = -1;
+                    if ssa_is_const(s, pv.b) && (s.values[pv.b].imm & 0xFFFFFFFF) == 1 && !ssa_is_const(s, pv.a) && !s.values[pv.a].folded {
+                        orig = pv.a;
+                    } else if ssa_is_const(s, pv.a) && (s.values[pv.a].imm & 0xFFFFFFFF) == 1 && !ssa_is_const(s, pv.b) && !s.values[pv.b].folded {
+                        orig = pv.b;
+                    }
+                    if orig >= 0 && ssa_absorb(s, b, q) {
+                        s.values[p].uses = 1;
+                        if ssa_absorb(s, b, p) {
+                            s.values[v].op = SO_BORROW;
+                            s.values[v].scale = 2;
+                            s.values[v].imm = 31;
+                            s.values[v].a = orig as! i32;
+                            s.values[v].b = -1;
+                            let u = ssa_begin(s);
+                            ssa_emit_use(s, orig, USE_ANY);
+                            ssa_finish(s, b, SO_BORROW, v, u);
+                            return true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         s.values[v].op = SO_BORROW;
         s.values[v].scale = if adds { 1 } else { 0 };
         s.values[v].imm = if w32 { 31 } else { 63 };
@@ -809,7 +855,13 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
 // Whether the branch at the end of b can compute a value itself.
 fn ssa_near(s: const Ssa&, b: i64, v: i64) -> bool {
     let x = s.values[v];
-    return x.uses == 1 && !x.folded && (x.bb == b || s.blocks[x.bb].freq * 1.01 >= s.blocks[b].freq && s.blocks[x.bb].header == s.blocks[b].header);
+    return x.uses == 1 && !x.folded && (x.bb == b || s.blocks[x.bb].header == s.blocks[b].header && (s.blocks[x.bb].freq * 1.01 >= s.blocks[b].freq || s.blocks[b].only == x.bb));
+}
+
+// Whether an early exit from block b to `exit` is unlikely compared to falling through to `fall`.
+inline fn ssa_unlikely(s: const Ssa&, b: i64, exit: i64, fall: i64) -> bool {
+    if ssa_rare(s, exit) || s.blocks[exit].freq < s.blocks[b].freq * 0.20 { return true; }
+    return s.blocks[fall].preds == 1 && s.blocks[fall].freq > s.blocks[b].freq * 0.80;
 }
 
 // Whether all parts of a condition joined by op can be tested one after the other. With mark, they become part of the branch.
@@ -955,8 +1007,8 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
         let c = s.blocks[b].cond;
         let x = s.values[c];
         if ssa_compares(x.op) { if ssa_near(s, b, c) { s.values[c].folded = true; } continue; }
-        // If one outcome is rare, comparisons joined by `or` or `and` are jumps of their own.
-        if x.op == 0x72 && ssa_rare(s, s.blocks[b].s0) || x.op == 0x71 && ssa_rare(s, s.blocks[b].s1) {
+        // If one outcome is unlikely, comparisons joined by `or` or `and` are jumps of their own.
+        if x.op == 0x72 && ssa_unlikely(s, b, s.blocks[b].s0, s.blocks[b].s1) || x.op == 0x71 && ssa_unlikely(s, b, s.blocks[b].s1, s.blocks[b].s0) {
             let one = ssa_near(s, b, x.a) && ssa_compares(s.values[x.a].op) || ssa_near(s, b, x.b) && ssa_compares(s.values[x.b].op);
             if one && ssa_near(s, b, c) && ssa_joins(s, b, c, x.op, false) { let _ = ssa_joins(s, b, c, x.op, true); }
         }
@@ -1770,7 +1822,35 @@ fn ssa_allocate(s: Ssa&) {
         let v = s.ra_intervals[i].value;
         if start >= s.ra_change { ssa_advance(s, start); }
         // A parameter that came on the stack is in its slot already.
-        if ssa_on_stack(s, v) && s.ra_first[v] == i { ssa_spill(s, i); continue; }
+        // If it is read inside a non-rare loop block, split before the outermost enclosing loop so
+        // the allocator can hoist the load out of the loop into a register.
+        if ssa_on_stack(s, v) && s.ra_first[v] == i {
+            if s.values[v].ty == ST_INT {
+                let need = ssa_next_point(s, i, start, USE_REG);
+                var hot = SSA_FAR;
+                var hot_b: i64 = -1;
+                var p = s.ra_intervals[i].point;
+                while p >= 0 {
+                    let pos = s.ra_points[p].pos;
+                    if pos >= need { break; }
+                    let pb = ssa_block_at(s, pos);
+                    if s.blocks[pb].depth > 0 && !ssa_rare(s, pb) { hot = pos; hot_b = pb; break; }
+                    p = s.ra_points[p].next;
+                }
+                if hot < need && hot_b >= 0 {
+                    var h = s.blocks[hot_b].header;
+                    while h >= 0 && s.blocks[h].outer >= 0 && s.blocks[s.blocks[h].outer].from > start {
+                        h = s.blocks[h].outer;
+                    }
+                    let target = if h >= 0 && s.blocks[h].from > start { s.blocks[h].from } else { hot };
+                    s.ra_intervals[i].reg = -1;
+                    let at = ssa_place(s, start, target);
+                    if at > start { ssa_push(s, ssa_split(s, i, at)); continue; }
+                }
+            }
+            ssa_spill(s, i);
+            continue;
+        }
         if s.values[v].ty != ST_INT { ssa_try_xmm(s, i); }
         else { ssa_try_int(s, i); }
     }
@@ -2176,6 +2256,8 @@ fn ssa_resolve(s: Ssa&) {
     for v in 0..s.values.len {
         let i = s.ra_first[v];
         if i < 0 || !s.ra_slotted[v] || s.values[v].op == SO_MOVI { continue; }
+        // A parameter arriving on the stack already lives in its immutable caller slot.
+        if ssa_on_stack(s, v) { s.ra_stored[v] = true; continue; }
         let def_freq = s.blocks[s.values[v].bb].freq;
         if bare_cut > 0 && s.blocks[s.values[v].bb].from < bare_cut && (s.ra_frame_freq < s.blocks[0].freq * 0.95 || s.ra_out_cost[v] < def_freq + bare_bonus) { continue; }
         if s.ra_intervals[i].reg >= 0 && s.ra_out_cost[v] >= def_freq { s.ra_stored[v] = true; }

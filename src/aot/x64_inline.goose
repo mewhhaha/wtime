@@ -136,7 +136,12 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
             seen_branch = true;
             continue;
         }
-        if deep && (op == 0xFC0A || op == 0xFC0B) { continue; }
+        if deep && (op == 0xFC0A || op == 0xFC0B) {
+            calls += 1;
+            let cold_call = x64_counts.len > 0 && (ins.aux == COUNT_ZERO || (entry > COUNT_ZERO && (ins.aux as i64) + 18 < (entry as i64)));
+            if !cold_call { hot_calls += 1; }
+            continue;
+        }
         if op == 0x0E || op == 0x12 || op == 0x13 || op == 0x15 || op == 0x1F
             || op == 0xFC08 || op == 0xFC0A || op == 0xFC0B
             || op == 0xD5 || op == 0xD6 || (op >= 0xE0 && op <= 0xE6)
@@ -164,7 +169,7 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
                 let cold_call = x64_counts.len > 0 && (ins.aux == COUNT_ZERO || (entry > COUNT_ZERO && (ins.aux as i64) + 18 < (entry as i64)));
                 if !trap_call && !cold_call { hot_calls += 1; }
             }
-        } else if op == 0x11 || op == 0x14 {
+        } else if op == 0x11 || op == 0x14 || op == 0x40 {
             calls += 1;
             let cold_call = x64_counts.len > 0 && (ins.aux == COUNT_ZERO || (entry > COUNT_ZERO && (ins.aux as i64) + 18 < (entry as i64)));
             if !cold_call { hot_calls += 1; }

@@ -4962,7 +4962,7 @@ fn compile_x64_emit_opt_bodies(
         leave.resize(m.bodies.len, false);
         if !x64_optimize && x64_count_path.len == 0 { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
         if program && !x64_optimize { ssa_leave_cold(m, leave); }
-        if (ssa_wide_abi || ssa_six_abi) && !library {
+        if ssa_wide_abi || ssa_six_abi {
             var refd = x64_referenced(m, func_lbls.len);
             if use_icf {
                 for bi in 0..m.bodies.len {
@@ -4980,6 +4980,18 @@ fn compile_x64_emit_opt_bodies(
                 let ty = m.subtypes[m.functions[bi]];
                 if !ssa_signature(m, ty, sig_lim) { continue; }
                 if vs_fast_scalar_params(m, ty) > 5 {
+                    if library {
+                        let b = m.bodies[bi];
+                        var leaf = true;
+                        for ip in b.insns_start..b.insns_start + b.insns_len {
+                            let op = m.insns[ip].opcode;
+                            if op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15 || op == 0x40 || op == 0xFC0A || op == 0xFC0B {
+                                leaf = false;
+                                break;
+                            }
+                        }
+                        if !leaf { continue; }
+                    }
                     ssa_wide_args[f] = true;
                     fast_lbls[f] = -1;
                 }
@@ -5430,10 +5442,10 @@ fn compile_x64_emit_all(
             let pg_lib = pgo;
             a.scrub_library = spectre;
             if pg_lib {
-                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pg_lib);
+                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pg_lib,context_bytes);
             } else {
                 var empty_pgo = Pgo {};
-                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,empty_pgo);
+                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,empty_pgo,context_bytes);
             }
         }
 
@@ -5818,7 +5830,7 @@ fn compile_x64_after_imports(
             context_bytes += 24*(m.memories.len as u32);
             a.extra_end = (context_bytes as i32)-24;
         }
-        let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
+        let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { XL_WORKER_LOCK };
         if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
         return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
@@ -5856,7 +5868,7 @@ fn compile_x64_after_imports(
         context_bytes += 24*(m.memories.len as u32);
         a.extra_end = (context_bytes as i32)-24;
     }
-    let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
+    let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { XL_WORKER_LOCK };
     if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
     for i in m.imported_globals {
         if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }

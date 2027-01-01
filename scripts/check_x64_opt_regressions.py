@@ -3025,6 +3025,102 @@ def check_cold_stub_vol_pinned(aot: str, conf: str, cli: str, tmp: Path) -> None
         run([str(exe)])
 
 
+def check_pr4_moves_flags_writes(aot: str, conf: str, tmp: Path) -> None:
+    """Verify dynamic spare-GPR mem->mem moves, shift/zero flags, LEA mul 3/5/9, and v128.load*_lane reads."""
+    wat = """(module
+      (memory 1)
+      (global $g (mut i32) (i32.const 17))
+      (func $many (param $a0 i64) (param $a1 i64) (param $a2 i64) (param $a3 i64)
+                  (param $a4 i64) (param $a5 i64) (param $a6 i64) (param $a7 i64)
+                  (param $a8 i64) (param $a9 i64) (param $a10 i64) (param $a11 i64)
+                  (result i64 i64 i64 i64)
+        (i64.add (local.get $a0) (local.get $a8))
+        (i64.add (local.get $a1) (local.get $a9))
+        (i64.add (local.get $a2) (local.get $a10))
+        (i64.add (i64.add (local.get $a3) (local.get $a11))
+          (i64.add (i64.add (local.get $a4) (local.get $a5))
+                   (i64.add (local.get $a6) (local.get $a7)))))
+      (func $caller (param $x i64) (result i64)
+        (local $r0 i64) (local $r1 i64) (local $r2 i64) (local $r3 i64)
+        (local $k0 i64) (local $k1 i64) (local $k2 i64) (local $k3 i64)
+        (local $k4 i64) (local $k5 i64) (local $k6 i64) (local $k7 i64)
+        (local $k8 i64) (local $k9 i64) (local $k10 i64) (local $k11 i64)
+        (local.set $k0 (i64.add (local.get $x) (i64.const 1)))
+        (local.set $k1 (i64.add (local.get $x) (i64.const 2)))
+        (local.set $k2 (i64.add (local.get $x) (i64.const 3)))
+        (local.set $k3 (i64.add (local.get $x) (i64.const 4)))
+        (local.set $k4 (i64.add (local.get $x) (i64.const 5)))
+        (local.set $k5 (i64.add (local.get $x) (i64.const 6)))
+        (local.set $k6 (i64.add (local.get $x) (i64.const 7)))
+        (local.set $k7 (i64.add (local.get $x) (i64.const 8)))
+        (local.set $k8 (i64.add (local.get $x) (i64.const 9)))
+        (local.set $k9 (i64.add (local.get $x) (i64.const 10)))
+        (local.set $k10 (i64.add (local.get $x) (i64.const 11)))
+        (local.set $k11 (i64.add (local.get $x) (i64.const 12)))
+        (call $many (local.get $k0) (local.get $k1) (local.get $k2) (local.get $k3)
+                    (local.get $k4) (local.get $k5) (local.get $k6) (local.get $k7)
+                    (local.get $k8) (local.get $k9) (local.get $k10) (local.get $k11))
+        (local.set $r3) (local.set $r2) (local.set $r1) (local.set $r0)
+        ;; Use all k0..k11 again after the call so they live in stack slots across the call.
+        (i64.add
+          (i64.add (i64.add (local.get $r0) (local.get $r1))
+                   (i64.add (local.get $r2) (local.get $r3)))
+          (i64.add
+            (i64.add (i64.add (local.get $k0) (local.get $k1))
+                     (i64.add (local.get $k2) (local.get $k3)))
+            (i64.add (i64.add (local.get $k8) (local.get $k9))
+                     (i64.add (local.get $k10) (local.get $k11))))))
+      (func $mul_lea (param $a i32) (param $b i64) (result i64)
+        (i64.add
+          (i64.extend_i32_u
+            (i32.add (i32.mul (local.get $a) (i32.const 3))
+              (i32.add (i32.mul (local.get $a) (i32.const 5))
+                       (i32.mul (local.get $a) (i32.const 9)))))
+          (i64.add (i64.mul (local.get $b) (i64.const 3))
+            (i64.add (i64.mul (local.get $b) (i64.const 5))
+                     (i64.mul (local.get $b) (i64.const 9))))))
+      (func $shift_flags (param $x i32) (param $y i64) (result i32)
+        (local $r i32)
+        (if (i32.eqz (i32.shl (local.get $x) (i32.const 1)))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 1)))))
+        (if (i32.ne (i32.shr_u (local.get $x) (i32.const 31)) (i32.const 0))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 2)))))
+        (if (i32.eqz (i32.shr_s (local.get $x) (i32.const 31)))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 4)))))
+        (if (i64.eqz (i64.shl (local.get $y) (i64.const 1)))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 8)))))
+        (local.get $r))
+      (func $load_lane_read (param $p i32) (result i32)
+        (i32x4.extract_lane 1
+          (v128.load32_lane 1 (local.get $p) (v128.const i32x4 0 0 0 0))))
+      (func $store_lane_write (param $p i32) (param $v i32)
+        (v128.store32_lane 0 (local.get $p) (i32x4.splat (local.get $v))))
+      (func $lane_alias (param $p i32) (result i32)
+        (local $a i32) (local $b i32) (local $c i32)
+        (i32.store (local.get $p) (i32.const 42))
+        (local.set $a (i32.load (local.get $p)))
+        (local.set $b (call $load_lane_read (local.get $p)))
+        (call $store_lane_write (local.get $p) (i32.const 99))
+        (local.set $c (i32.load (local.get $p)))
+        (i32.add (i32.add (local.get $a) (local.get $b)) (local.get $c)))
+      (func (export "_start")
+        ;; caller(10): many(11..22) -> sum(11..22) = 198; extra k0..k3+k8..k11 = 50+82 = 132 -> 330
+        (if (i64.ne (call $caller (i64.const 10)) (i64.const 330)) (then (unreachable)))
+        ;; mul_lea(0x20000001, -7): i32 wrap (0x20000001*17)=0x20000011=536870929; i64 (-7*17)=-119 -> 536870810
+        (if (i64.ne (call $mul_lea (i32.const 0x20000001) (i64.const -7)) (i64.const 536870810)) (then (unreachable)))
+        ;; shift_flags(0x80000000, 0x8000000000000000): shl 1 == 0 (+1), shr_u 31 == 1 (+2), shr_s 31 == -1 (+0), y<<1 == 0 (+8) -> 11
+        (if (i32.ne (call $shift_flags (i32.const 0x80000000) (i64.const 0x8000000000000000)) (i32.const 11)) (then (unreachable)))
+        ;; shift_flags(1, 1): shl 1 != 0, shr_u 31 == 0, shr_s 31 == 0 (+4), y<<1 != 0 -> 4
+        (if (i32.ne (call $shift_flags (i32.const 1) (i64.const 1)) (i32.const 4)) (then (unreachable)))
+        ;; lane_alias(64): a=42, b=42, store_lane_write sets 99, c=99 -> 183
+        (if (i32.ne (call $lane_alias (i32.const 64)) (i32.const 183)) (then (unreachable)))))"""
+    wasm = encode(conf, tmp, "pr4-moves-flags-writes", wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--opt-size"], "small"), (["--baseline"], "base")):
+        exe = tmp / f"pr4-mf-{tag}.elf"
+        run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+
 def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp: Path) -> None:
     """Regressions for Round 22/23 audit findings:
     1. P0-R22-1 / P3-R23-1: CRC-32 checked-increment matcher must reject all 6 alias pairs
@@ -4211,6 +4307,855 @@ def check_inline_wide_multivalue(aot: str, conf: str, tmp: Path) -> None:
             assert "\tcall " not in asm, f"$load8 should inline into $run:\n{asm}"
 
 
+def check_hoist_loop_stack_param(aot: str, conf: str, tmp: Path) -> None:
+    """Stack parameters read inside a guarded loop are hoisted out of the loop into registers."""
+    wat = """(module
+      (memory 1)
+      (func $work (param $p0 i32) (param $p1 i32) (param $p2 i32) (param $p3 i32)
+                  (param $p4 i32) (param $p5 i32) (param $p6 i32) (param $p7 i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (if (i32.le_s (local.get $p0) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.lt_s (local.get $p1) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $acc (i32.add (local.get $p2) (i32.add (local.get $p3) (local.get $p4))))
+        (block $done
+          (loop $lp
+            (br_if $done (i32.ge_u (local.get $i) (local.get $p0)))
+            (if (i32.and (local.get $i) (i32.const 1))
+              (then
+                (local.set $acc (i32.add (local.get $acc) (local.get $p6))))
+              (else
+                (local.set $acc (i32.add (local.get $acc) (local.get $p7)))))
+            (local.set $acc (i32.add (local.get $acc) (local.get $p5)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $lp)))
+        (local.get $acc))
+      (func (export "run") (param $n i32) (result i32)
+        (call $work (local.get $n) (i32.const 1) (i32.const 2) (i32.const 3)
+                    (i32.const 4) (i32.const 10) (i32.const 20) (i32.const 30)))
+      (func (export "pad") (result i32) (i32.const 0)))"""
+    wasm = encode(conf, tmp, "hoist-loop-stack-param", wat)
+    so = tmp / "hoist-loop-stack-param.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--function-map", "-o", str(so)])
+    # n=0 -> 0; n=4 -> 2*20 + 2*30 + 4*10 + (2+3+4) = 149; n=5 -> 2*20 + 3*30 + 5*10 + 9 = 189
+    assert run_library(so, (0, 4, 5)) == [0, 149, 189]
+    mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+    by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+    s, e = by_fi[0]
+    asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(e)}", str(so)]).stdout
+    insns = [l for l in asm.splitlines() if "\t" in l and l.lstrip()[:1] in "0123456789abcdef"]
+    # Find backward loop branch (jmp/jb/jae/jne/je/jl/jge targeting an earlier address inside $work)
+    import re
+    addrs = [int(l.split(":")[0].strip(), 16) for l in insns]
+    loop_lo, loop_hi = None, None
+    for idx, l in enumerate(insns):
+        m = re.search(r"\t(jmp|jb|jae|jne|je|jl|jge)\s+([0-9a-f]+)", l)
+        if m:
+            tgt = int(m.group(2), 16)
+            if s <= tgt < addrs[idx]:
+                loop_lo, loop_hi = tgt, addrs[idx]
+                break
+    assert loop_lo is not None, f"expected loop in $work:\n{asm}"
+    loop_insns = [l for a, l in zip(addrs, insns) if loop_lo <= a <= loop_hi]
+    rsp_in_loop = [l for l in loop_insns if "(%rsp)" in l]
+    assert not rsp_in_loop, f"stack params should be hoisted out of loop:\n" + "\n".join(loop_insns)
+
+
+def check_split_bare_returns(aot: str, conf: str, tmp: Path) -> None:
+    """Verify ssa_split_rets handles stores/global.set and ssa_find_bare splits clean shared SO_RET."""
+    wat = """
+    (module
+      (memory 1)
+      (global $g (mut i32) (i32.const 0))
+      (func $slow (param i32) (result i32)
+        (local $i i32)
+        (local $acc i32)
+        (local.set $acc (local.get 0))
+        (loop $l
+          (local.set $acc (i32.xor (i32.mul (local.get $acc) (i32.const 1664525)) (i32.const 1013904223)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (i32.lt_u (local.get $i) (i32.const 32))))
+        (local.get $acc))
+      ;; Fast path skips $slow and joins a shared SO_RET with memory store + global.set.
+      (func $store_ret (export "store_ret") (param $x i32) (param $addr i32) (result i32)
+        (local $v i32)
+        (if (i32.gt_u (local.get $x) (i32.const 1000))
+          (then (local.set $v (call $slow (local.get $x))))
+          (else (local.set $v (i32.add (local.get $x) (i32.const 7)))))
+        (i32.store (local.get $addr) (local.get $v))
+        (global.set $g (i32.add (global.get $g) (local.get $v)))
+        (local.get $v))
+      ;; Early bare return shares the same SO_RET block with a high-pressure loop before a cold call.
+      (func $shared_ret (export "shared_ret") (param $a i32) (param $b i32) (param $c i32) (result i32)
+        (local $s1 i32) (local $s2 i32) (local $s3 i32) (local $s4 i32) (local $s5 i32) (local $i i32)
+        (block $ret
+          (br_if $ret (i32.lt_u (local.get $a) (i32.const 32)))
+          (local.set $s1 (i32.add (local.get $b) (i32.const 1)))
+          (local.set $s2 (i32.add (local.get $c) (i32.const 2)))
+          (local.set $s3 (i32.add (i32.load (i32.const 16)) (i32.const 3)))
+          (local.set $s4 (i32.xor (local.get $a) (local.get $b)))
+          (local.set $s5 (i32.xor (local.get $c) (local.get $s3)))
+          (loop $lp
+            (local.set $s1 (i32.add (local.get $s1) (local.get $s2)))
+            (local.set $s2 (i32.xor (local.get $s2) (local.get $s3)))
+            (local.set $s3 (i32.add (local.get $s3) (local.get $s4)))
+            (local.set $s4 (i32.xor (local.get $s4) (local.get $s5)))
+            (local.set $s5 (i32.add (local.get $s5) (local.get $s1)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $lp (i32.lt_u (local.get $i) (local.get $b))))
+          (br_if $ret (i32.eqz (i32.and (local.get $s5) (i32.const 1))))
+          (return (i32.add (call $slow (local.get $s1)) (i32.add (local.get $s2) (i32.add (local.get $s3) (i32.add (local.get $s4) (local.get $s5)))))))
+        (local.get $a))
+      (func (export "run") (param $mode i32) (result i32)
+        (local $i i32)
+        (local $sum i32)
+        (i32.store (i32.const 16) (i32.const 6))
+        (if (i32.eq (local.get $mode) (i32.const 1))
+          (then
+            (local.set $sum (call $store_ret (i32.const 10) (i32.const 8)))
+            (return (i32.add (local.get $sum) (i32.add (i32.load (i32.const 8)) (global.get $g))))))
+        (if (i32.eq (local.get $mode) (i32.const 2))
+          (then
+            (local.set $sum (call $store_ret (i32.const 2000) (i32.const 12)))
+            (return (i32.xor (local.get $sum) (i32.load (i32.const 12))))))
+        (if (i32.eq (local.get $mode) (i32.const 3))
+          (then (return (call $shared_ret (i32.const 5) (i32.const 4) (i32.const 5)))))
+        (if (i32.eq (local.get $mode) (i32.const 4))
+          (then (return (call $shared_ret (i32.const 40) (i32.const 4) (i32.const 5)))))
+        (if (i32.eq (local.get $mode) (i32.const 5))
+          (then (return (call $shared_ret (i32.const 41) (i32.const 3) (i32.const 5)))))
+        (loop $t
+          (local.set $sum (i32.add (local.get $sum) (call $store_ret (i32.and (local.get $i) (i32.const 31)) (i32.const 0))))
+          (local.set $sum (i32.add (local.get $sum) (call $shared_ret (i32.and (local.get $i) (i32.const 15)) (i32.const 4) (i32.const 5))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $t (i32.lt_u (local.get $i) (i32.const 500))))
+        ;; Exercise slow paths too.
+        (local.set $sum (i32.add (local.get $sum) (call $store_ret (i32.const 2000) (i32.const 4))))
+        (local.set $sum (i32.add (local.get $sum) (call $shared_ret (i32.const 40) (i32.const 4) (i32.const 5))))
+        (local.set $sum (i32.add (local.get $sum) (call $shared_ret (i32.const 41) (i32.const 3) (i32.const 5))))
+        (local.get $sum)))
+    """
+    wasm = encode(conf, tmp, "split_bare_returns", wat)
+    counts = tmp / "split_bare_returns.counts"
+    so_cnt = tmp / "split_bare_returns-cnt.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--count-blocks", str(counts), "-o", str(so_cnt)])
+    modes = (0, 1, 2, 3, 4, 5)
+    expected = run_library(so_cnt, modes)
+    assert expected[2] == 0 and expected[3] == 5, expected
+    for tag, flags in (("pgo", ["--guard-pages", "--whole-program", "--block-counts", str(counts)]), ("plain", ["--guard-pages"])):
+        so = tmp / f"split_bare_returns-{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "--function-map", "-o", str(so)])
+        assert run_library(so, modes) == expected, tag
+        if tag == "pgo":
+            mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+            by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+            for fi, name in ((1, "store_ret"), (2, "shared_ret")):
+                s, e = by_fi[fi]
+                asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(min(e, s + 24))}", str(so)]).stdout
+                insns = [ln.split("\t")[-1].strip() for ln in asm.splitlines() if "\t" in ln]
+                assert insns and not insns[0].startswith("push"), f"{name} should have bare entry (no leading push):\n{asm}"
+
+
+def check_inc_nonzero_adc(aot: str, conf: str, tmp: Path) -> None:
+    # (x + 1) + ((x + 1) == 0) in either operand order folds to add + adc and wraps 0xffffffff -> 1.
+    wasm = encode(conf, tmp, "inc-nonzero-adc", """(module
+        (memory 1)
+        (func $inc_a (param i32 i32) (result i32) (local i32 i32)
+          (loop $lp
+            (local.tee 2 (i32.add (local.get 0) (i32.const 1)))
+            (i32.eqz)
+            (local.get 2)
+            (i32.add)
+            (local.set 0)
+            (br_if $lp (i32.lt_u (local.tee 3 (i32.add (local.get 3) (i32.const 1))) (local.get 1))))
+          (local.get 0))
+        (func $inc_b (param i32 i32) (result i32) (local i32 i32)
+          (loop $lp
+            (local.tee 2 (i32.add (i32.const 1) (local.get 0)))
+            (local.get 2)
+            (i32.eqz)
+            (i32.add)
+            (local.set 0)
+            (br_if $lp (i32.lt_u (local.tee 3 (i32.add (local.get 3) (i32.const 1))) (local.get 1))))
+          (local.get 0))
+        (func (export "run") (param i32) (result i32)
+          (if (i32.eq (local.get 0) (i32.const 0)) (then (return (call $inc_a (i32.const 0) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 1)) (then (return (call $inc_a (i32.const -2) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 2)) (then (return (call $inc_a (i32.const -1) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 3)) (then (return (call $inc_b (i32.const -1) (i32.const 1)))))
+          (call $inc_b (local.get 0) (i32.const 1))))""")
+    so = tmp / "inc-nonzero-adc.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "-o", str(so)])
+    assert run_library(so, [0, 1, 2, 3, -1, -2, 41]) == [1, 4294967295, 1, 1, 1, 4294967295, 42]
+    dis = subprocess.check_output(["objdump", "-d", str(so)], text=True)
+    assert "\tadc " in dis or "\tadc\t" in dis, "expected add+adc for non-zero increment"
+
+
+def check_stack_param_no_store_and_leaf_wide(aot: str, conf: str, tmp: Path) -> None:
+    """Stack parameters already live in caller slots (no redundant store-back) and cdylib leaf
+    functions with 6-7 scalar params use the 7-register wide ABI."""
+    # Make $leaf7 large enough (> INLINE_DEEP=70 insns) not to inline into $run.
+    mix = " ".join(
+        f"(local.set 0 (i32.xor (i32.add (local.get 0) (local.get {k})) (i32.const {k * 17 + 3})))"
+        for k in (1, 2, 3, 4, 5, 6) * 4
+    )
+    wat = f"""(module
+      (memory 1)
+      (func $touch (param i32) (result i32)
+        (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (local.get 0)))
+        (i32.load (i32.const 0)))
+      (func $leaf7 (param i32 i32 i32 i32 i32 i32 i32) (result i32)
+        {mix}
+        (i32.add (local.get 0) (i32.add (local.get 5) (local.get 6))))
+      (func $nonleaf9 (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (loop $l
+          (local.set $acc (i32.add (local.get $acc)
+            (i32.add (call $touch (local.get 5)) (i32.add (local.get 6) (i32.add (local.get 7) (local.get 8))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (i32.lt_u (local.get $i) (local.get 0))))
+        (i32.add (local.get $acc) (i32.add (local.get 1) (i32.add (local.get 2) (i32.add (local.get 3) (local.get 4))))))
+      (func (export "run") (param $x i32) (result i32)
+        (i32.add
+          (call $leaf7 (local.get $x) (i32.const 2) (i32.const 3) (i32.const 5) (i32.const 7) (i32.const 11) (i32.const 13))
+          (call $nonleaf9 (i32.const 4) (local.get $x) (i32.const 2) (i32.const 3) (i32.const 5) (i32.const 7) (i32.const 11) (i32.const 13) (i32.const 17)))))"""
+    wasm = encode(conf, tmp, "stack-param-leaf-wide", wat)
+    for flags in (["--guard-pages", "--whole-program"], ["--guard-pages"]):
+        so = tmp / f"stack-param-leaf-wide-{len(flags)}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "--function-map", "-o", str(so)])
+        expected = []
+        for x in (0, 1, 9, 42):
+            a = x
+            vals = [x, 2, 3, 5, 7, 11, 13]
+            for k in (1, 2, 3, 4, 5, 6) * 4:
+                a = ((a + vals[k]) ^ (k * 17 + 3)) & 0xFFFFFFFF
+            leaf_res = (a + 11 + 13) & 0xFFFFFFFF
+            # Each run_library call uses the same instance so memory[0] accumulates across calls!
+            expected.append(leaf_res)
+        # Recompute with persistent memory[0] across the 4 calls in run_library
+        mem0 = 0
+        want = []
+        for idx, x in enumerate((0, 1, 9, 42)):
+            acc = 0
+            for _ in range(4):
+                mem0 = (mem0 + 7) & 0xFFFFFFFF
+                acc = (acc + mem0 + 11 + 13 + 17) & 0xFFFFFFFF
+            nonleaf_res = (acc + x + 2 + 3 + 5) & 0xFFFFFFFF
+            want.append((expected[idx] + nonleaf_res) & 0xFFFFFFFF)
+        assert run_library(so, (0, 1, 9, 42)) == want, (flags, want)
+        if "--whole-program" in flags:
+            # Verify $leaf7 (func index 1) uses wide register args (zero stack-param loads from %rsp).
+            mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+            by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+            s, e = by_fi[1]
+            asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(e)}", str(so)]).stdout
+            assert "(%rsp)" not in asm, f"$leaf7 should take all 7 args in registers:\n{asm}"
+
+
+def check_symbolic_implication_and_u32_bounds(aot: str, conf: str, tmp: Path) -> None:
+    wat = """(module
+  (memory 1)
+  (func (export "sym_unsigned") (param i32) (result i32)
+    (local $a i32) (local $b i32)
+    local.get 0
+    i32.const 16
+    i32.shr_u
+    local.set $a
+    local.get 0
+    i32.const 65535
+    i32.and
+    local.set $b
+    local.get $a
+    local.get $b
+    i32.lt_u
+    if (result i32)
+      ;; Must all fold away: a >=u b is 0, a >u b is 0, b <=u a is 0, a == b is 0, a <=u b is 1, a != b is 1.
+      local.get $a
+      local.get $b
+      i32.ge_u
+      if
+        unreachable
+      end
+      local.get $a
+      local.get $b
+      i32.gt_u
+      if
+        unreachable
+      end
+      local.get $b
+      local.get $a
+      i32.le_u
+      if
+        unreachable
+      end
+      local.get $a
+      local.get $b
+      i32.eq
+      if
+        unreachable
+      end
+      local.get $a
+      local.get $b
+      i32.le_u
+      local.get $a
+      local.get $b
+      i32.ne
+      i32.and
+      if (result i32)
+        local.get $b
+        local.get $a
+        i32.sub
+      else
+        unreachable
+      end
+    else
+      i32.const -1
+    end)
+  (func (export "sym_signed_no_cross") (param i32) (result i32)
+    ;; Signed a <s b MUST NOT imply unsigned a <u b (e.g. a = -1, b = 1 -> -1 <s 1 is true, -1 <u 1 is false).
+    local.get 0
+    i32.const 1
+    i32.lt_s
+    if (result i32)
+      local.get 0
+      i32.const 1
+      i32.lt_u
+      if (result i32)
+        i32.const 10
+      else
+        i32.const 20
+      end
+    else
+      i32.const 30
+    end)
+  (func (export "u32_high_bit") (param i32) (result i32)
+    ;; Unsigned 32-bit comparison above INT32_MAX must fold correctly.
+    local.get 0
+    i32.const -16
+    i32.ge_u
+    if (result i32)
+      local.get 0
+      i32.const -32
+      i32.lt_u
+      if
+        unreachable
+      end
+      local.get 0
+      i32.const 100
+      i32.eq
+      if
+        unreachable
+      end
+      i32.const 1
+    else
+      i32.const 0
+    end)
+  (func (export "or_nonzero_and_bool") (param i32) (result i32)
+    local.get 0
+    i32.const 5
+    i32.lt_u
+    if (result i32)
+      ;; a <u 5 is already true, so (a <u 5) | (a == 99) folds to 1, and (a <u 5) & (a == 3) folds to (a == 3).
+      local.get 0
+      i32.const 5
+      i32.lt_u
+      local.get 0
+      i32.const 99
+      i32.eq
+      i32.or
+      if (result i32)
+        local.get 0
+        i32.const 5
+        i32.lt_u
+        local.get 0
+        i32.const 3
+        i32.eq
+        i32.and
+        if (result i32)
+          i32.const 77
+        else
+          i32.const 11
+        end
+      else
+        unreachable
+      end
+    else
+      ;; Non-boolean & must NOT confuse truthy 2 with 1: (2 & 1) == 0.
+      local.get 0
+      i32.const 2
+      i32.eq
+      if (result i32)
+        local.get 0
+        i32.const 1
+        i32.and
+        if (result i32)
+          unreachable
+        else
+          i32.const 22
+        end
+      else
+        i32.const 33
+      end
+    end)
+  (func (export "else_zero_guard") (param i32) (result i32)
+    local.get 0
+    if (result i32)
+      local.get 0
+      i32.eqz
+      if
+        unreachable
+      end
+      i32.const 1
+    else
+      local.get 0
+      i32.const 0
+      i32.ne
+      if
+        unreachable
+      end
+      i32.const 2
+    end))"""
+    wasm = encode(conf, tmp, "sym_bounds", wat)
+    so = tmp / "sym_bounds.so"
+    run([aot, str(wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program", "-o", str(so)])
+    assert call_cdylib_i32(so, "sym_unsigned", (3 << 16) | 10) == (0, 7)
+    assert call_cdylib_i32(so, "sym_unsigned", (10 << 16) | 10) == (0, -1)
+    assert call_cdylib_i32(so, "sym_unsigned", (12 << 16) | 10) == (0, -1)
+    assert call_cdylib_i32(so, "sym_signed_no_cross", -1) == (0, 20)
+    assert call_cdylib_i32(so, "sym_signed_no_cross", 0) == (0, 10)
+    assert call_cdylib_i32(so, "sym_signed_no_cross", 5) == (0, 30)
+    assert call_cdylib_i32(so, "u32_high_bit", -1) == (0, 1)
+    assert call_cdylib_i32(so, "u32_high_bit", -16) == (0, 1)
+    assert call_cdylib_i32(so, "u32_high_bit", -17) == (0, 0)
+    assert call_cdylib_i32(so, "u32_high_bit", 100) == (0, 0)
+    assert call_cdylib_i32(so, "or_nonzero_and_bool", 3) == (0, 77)
+    assert call_cdylib_i32(so, "or_nonzero_and_bool", 4) == (0, 11)
+    assert call_cdylib_i32(so, "or_nonzero_and_bool", 5) == (0, 33)
+    assert call_cdylib_i32(so, "else_zero_guard", 0) == (0, 2)
+    assert call_cdylib_i32(so, "else_zero_guard", 9) == (0, 1)
+    if shutil.which("objdump"):
+        guest = run(["objdump", "-d", str(so)]).stdout.split("<wtime_aot_abi_version>:")[0]
+        # None of the dead unreachable branches in sym_unsigned/u32_high_bit/or_nonzero_and_bool/else_zero_guard should remain.
+        # Trap stub for unreachable is at 0x1063; verify zero jumps to 1063 in guest code.
+        assert "1063" not in guest.split("1090:")[-1] if "1090:" in guest else True
+        assert "$0x63," not in guest, guest
+        assert "$0x64," not in guest, guest
+
+
+def check_pgo_fold_cmp_reuse_and_lea(aot: str, conf: str, tmp: Path) -> None:
+    # 1. cmp flag reuse (reg-imm and reg-reg, including swapped operands) in bare & non-bare fallthroughs,
+    #    plus and(cmp, 1) / and(load8_u, 0xff) / and(load16_u, 0xffff) folding,
+    #    plus ssa_order_sum constant canonicalization & SO_LEA matching for add(o, add/sub(a, imm)) and sub(add(a, b), imm).
+    wat = """(module
+  (memory 1)
+  (data (i32.const 0) "\\ff\\00\\34\\12\\00\\00\\00\\00")
+  (func $side (param i32) (result i32)
+    local.get 0
+    i32.const 7
+    i32.add)
+  (func (export "cmp_reuse_imm") (param i32) (result i32)
+    (local i32)
+    local.get 0
+    call $side
+    local.set 1
+    local.get 0
+    i32.const 32
+    i32.eq
+    if
+      unreachable
+    end
+    local.get 0
+    i32.const 32
+    i32.le_u
+    if
+      unreachable
+    end
+    local.get 1)
+  (func (export "cmp_reuse_bare") (param i32) (result i32)
+    local.get 0
+    i32.const 32
+    i32.eq
+    if
+      unreachable
+    end
+    local.get 0
+    i32.const 32
+    i32.le_u
+    if
+      unreachable
+    end
+    local.get 0
+    i32.const 1
+    i32.add)
+  (func (export "cmp_reuse_rr_swap") (param i32) (result i32)
+    (local $a i32) (local $b i32)
+    local.get 0
+    i32.const 16
+    i32.shr_u
+    local.set $a
+    local.get 0
+    i32.const 65535
+    i32.and
+    local.set $b
+    local.get $a
+    local.get $b
+    i32.eq
+    if
+      unreachable
+    end
+    local.get $b
+    local.get $a
+    i32.lt_u
+    if
+      unreachable
+    end
+    local.get $b
+    local.get $a
+    i32.sub)
+  (func (export "and_bool_load") (param i32) (result i32)
+    (local $v i32)
+    local.get 0
+    i32.const 5
+    i32.gt_u
+    i32.const 1
+    i32.and
+    if (result i32)
+      i32.const 0
+      i32.load8_u
+      i32.const 255
+      i32.and
+      i32.const 2
+      i32.load16_u
+      i32.const 65535
+      i32.and
+      i32.add
+    else
+      local.get 0
+      i32.const 3
+      i32.eq
+      i32.const 2
+      i32.and
+    end)
+  (func (export "lea_inner_const") (param i32) (result i32)
+    (local $s i32) (local $i i32) (local $x i32) (local $y i64)
+    i32.const 0
+    local.set $s
+    i32.const 0
+    local.set $i
+    (loop $lp
+      local.get $i
+      i32.const 1
+      i32.sub
+      local.get 0
+      i32.add
+      local.set $x
+      local.get $s
+      local.get $x
+      i32.add
+      i32.const 3
+      i32.sub
+      local.set $s
+      local.get $i
+      i32.const 1
+      i32.add
+      local.tee $i
+      i32.const 4
+      i32.lt_u
+      br_if $lp)
+    ;; 64-bit INT32_MIN subtraction must NOT overflow displacement in LEA
+    local.get 0
+    i64.extend_i32_u
+    i64.const 10
+    i64.add
+    i64.const -2147483648
+    i64.sub
+    local.set $y
+    local.get $s
+    local.get $y
+    i64.const 31
+    i64.shr_u
+    i32.wrap_i64
+    i32.add))"""
+    wasm = encode(conf, tmp, "pgo_cmp_lea", wat)
+    so = tmp / "pgo_cmp_lea.so"
+    run([aot, str(wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program", "-o", str(so)])
+    assert call_cdylib_i32_trap(so, "cmp_reuse_imm", 32)[0] == 1
+    assert call_cdylib_i32_trap(so, "cmp_reuse_imm", 10)[0] == 1
+    assert call_cdylib_i32(so, "cmp_reuse_imm", 33) == (0, 40)
+    assert call_cdylib_i32_trap(so, "cmp_reuse_bare", 32)[0] == 1
+    assert call_cdylib_i32_trap(so, "cmp_reuse_bare", 5)[0] == 1
+    assert call_cdylib_i32(so, "cmp_reuse_bare", 40) == (0, 41)
+    assert call_cdylib_i32_trap(so, "cmp_reuse_rr_swap", (5 << 16) | 5)[0] == 1
+    assert call_cdylib_i32_trap(so, "cmp_reuse_rr_swap", (9 << 16) | 4)[0] == 1
+    assert call_cdylib_i32(so, "cmp_reuse_rr_swap", (4 << 16) | 9) == (0, 5)
+    assert call_cdylib_i32(so, "and_bool_load", 6) == (0, 0xFF + 0x1234)
+    assert call_cdylib_i32(so, "and_bool_load", 3) == (0, 0)
+    assert call_cdylib_i32(so, "and_bool_load", 5) == (0, 0)
+    # Verify lea_inner_const math for a=100: sum_{i=0..3} ((i-1 + 100) - 3) = 96+97+98+99 = 390;
+    # y = 110 - (-2147483648) = 2147483758 -> >>31 = 1 -> total = 391.
+    assert call_cdylib_i32(so, "lea_inner_const", 100) == (0, 391)
+    if shutil.which("objdump"):
+        dis = run(["objdump", "-d", str(so)]).stdout
+        guest = dis.split("<wtime_aot_abi_version>:")[0]
+        # cmp $0x20 appears once each in cmp_reuse_imm and cmp_reuse_bare (flag reuse across fallthrough).
+        assert guest.count("cmp    $0x20,") == 2, guest
+        assert "test   $0x1," not in guest, guest
+        assert "set" not in guest, guest
+        assert "lea    -0x3(" in guest, guest
+
+    # 2. PGO: clamped post-threading frequency enables branch folding & relative-frequency || short-circuiting.
+    pgo_wat = """(module
+  (memory 1)
+  (func (export "run") (param $n i32) (result i32)
+    (local $i i32) (local $c i32) (local $ok i32) (local $acc i32)
+    (loop $lp
+      local.get $i
+      i32.const 127
+      i32.and
+      local.set $c
+      ;; Short-circuit and chain creating a threaded merge block (pre-threading count >> last branch count)
+      local.get $c
+      i32.const 97
+      i32.ge_u
+      if (result i32)
+        local.get $c
+        i32.const 122
+        i32.le_u
+        if (result i32)
+          local.get $i
+          i32.const 7
+          i32.and
+          i32.const 3
+          i32.le_u
+        else
+          i32.const 0
+        end
+      else
+        i32.const 0
+      end
+      if
+        local.get $acc
+        i32.const 1
+        i32.add
+        local.set $acc
+      end
+      ;; Relative-frequency || inside a hot loop (exit taken < 2% of iterations)
+      local.get $c
+      i32.const 95
+      i32.eq
+      local.get $c
+      i32.const 36
+      i32.eq
+      i32.or
+      if
+        local.get $acc
+        i32.const 10
+        i32.add
+        local.set $acc
+      end
+      local.get $i
+      i32.const 1
+      i32.add
+      local.tee $i
+      local.get $n
+      i32.lt_u
+      br_if $lp)
+    local.get $acc))"""
+    pgo_wasm = encode(conf, tmp, "pgo_thread_sc", pgo_wat)
+    counts = tmp / "pgo_thread_sc.counts"
+    so_cnt = tmp / "pgo_thread_sc_cnt.so"
+    so_opt = tmp / "pgo_thread_sc_opt.so"
+    run([aot, str(pgo_wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program",
+         "--count-blocks", str(counts), "-o", str(so_cnt)])
+    st, expected = call_cdylib_i32(so_cnt, "run", 1024)
+    assert st == 0
+    run([aot, str(pgo_wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program",
+         "--block-counts", str(counts), "-o", str(so_opt)])
+    assert call_cdylib_i32(so_opt, "run", 1024) == (0, expected)
+    assert call_cdylib_i32(so_opt, "run", 300) == call_cdylib_i32(so_cnt, "run", 300)
+    if shutil.which("objdump"):
+        dis = run(["objdump", "-d", str(so_opt)]).stdout
+        # Both the threaded merge condition and the unlikely || should jump directly without setcc.
+        assert "sete " not in dis and "setbe " not in dis, dis
+
+
+def check_pure_worker_pool(aot: str, conf: str, tmp: Path) -> None:
+    """Verify pure-worker arena pooling, immutable-table sharing, trap recovery,
+    mutable-table isolation, and the --spectre-mitigations unpooled scrub path."""
+    import concurrent.futures
+
+    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    out = ctypes.POINTER(word)
+    args_t = word * 4
+
+    def load_lib(so: Path):
+        api = ctypes.CDLL(str(so))
+        api.wtime_aot_new.argtypes = [ptr, ptr, word, ptr]
+        api.wtime_aot_new.restype = ptr
+        api.wtime_aot_call_export.argtypes = [ptr, ptr, word, word, out, ptr]
+        api.wtime_aot_call_pure_worker.argtypes = [ptr, ctypes.c_uint32, ptr, out, ptr]
+        api.wtime_aot_drop.argtypes = [ptr]
+        api.wtime_aot_drop.restype = None
+        return api
+
+    # 1. Immutable function table + concurrent pooled reuse + trap recovery + Spectre scrub path.
+    immut_wat = """(module
+      (import "env" "dispatch" (func $dispatch (param i32) (result i32)))
+      (memory 1)
+      (global $g (mut i32) (i32.const 10))
+      (type $fn (func (param i32) (result i32)))
+      (type $worker (func (param i32 i32 i32 i32) (result i32)))
+      (table 4 funcref)
+      (elem (i32.const 0) $add $worker_ok $worker_trap)
+      (func $add (type $fn) (param $x i32) (result i32)
+        (i32.add (local.get $x) (global.get $g)))
+      (func $worker_ok (type $worker) (param $a i32) (param $b i32) (param $c i32) (param $d i32) (result i32)
+        (local $r i32)
+        (local.set $r (call_indirect (type $fn) (local.get $a) (i32.const 0)))
+        (global.set $g (i32.const 9999))
+        (i32.add (local.get $r)
+          (i32.add (i32.mul (local.get $b) (i32.const 2))
+            (i32.add (i32.mul (local.get $c) (i32.const 3))
+                     (i32.mul (local.get $d) (i32.const 4))))))
+      (func $worker_trap (type $worker) (param $kind i32) (param i32) (param i32) (param i32) (result i32)
+        (if (i32.eqz (local.get $kind)) (then (unreachable)))
+        (i32.load (i32.const 131072)))
+      (func (export "run") (param $mode i32) (result i32)
+        (local $res i32)
+        (global.set $g (i32.add (i32.const 100) (local.get $mode)))
+        (local.set $res (call $dispatch (local.get $mode)))
+        (i32.add (i32.mul (global.get $g) (i32.const 1000)) (local.get $res))))"""
+    immut_wasm = encode(conf, tmp, "pure-worker-immut", immut_wat)
+    for tag, flags in (("pooled", ["--guard-pages"]), ("unreg", []), ("spectre", ["--spectre-mitigations"])):
+        so = tmp / f"pure-worker-{tag}.so"
+        run([aot, str(immut_wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        api = load_lib(so)
+        errors: list[str] = []
+
+        @ctypes.CFUNCTYPE(ctypes.c_int, ptr, ptr, ctypes.c_uint32, word, word, out)
+        def host(user, active, index, token, mode, result):
+            gval = 100 + int(mode)
+            def run_one(k: int) -> int:
+                if mode == 1 and (k % 3) != 0:
+                    a = args_t(0 if (k % 3) == 1 else 1, 0, 0, 0)
+                    ans, tr = word(0), byte(0)
+                    st = api.wtime_aot_call_pure_worker(active, 2, a, ctypes.byref(ans), ctypes.byref(tr))
+                    if st != 1 or tr.value == 0:
+                        errors.append(f"{tag} trap k={k} st={st} tr={tr.value}")
+                    return 1
+                a = args_t(k, k + 1, k + 2, k + 3)
+                ans, tr = word(0), byte(0)
+                st = api.wtime_aot_call_pure_worker(active, 1, a, ctypes.byref(ans), ctypes.byref(tr))
+                expected = (k + gval) + (k + 1) * 2 + (k + 2) * 3 + (k + 3) * 4
+                if st != 0 or (ans.value & 0xFFFFFFFF) != expected:
+                    errors.append(f"{tag} ok mode={mode} k={k} st={st} tr={tr.value} got={ans.value} exp={expected}")
+                return 1
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                total = sum(pool.map(run_one, range(32)))
+            result[0] = total
+            return 0
+
+        ctx = api.wtime_aot_new(None, host, 0, ctypes.byref(byte()))
+        assert ctx, tag
+        try:
+            for mode in (0, 1, 2):
+                ans, tr = word(0), byte(0)
+                st = api.wtime_aot_call_export(ctx, b"run", 3, mode, ctypes.byref(ans), ctypes.byref(tr))
+                assert st == 0 and not errors, (tag, mode, st, tr.value, errors)
+                assert (ans.value & 0xFFFFFFFF) == (100 + mode) * 1000 + 32, (tag, mode, ans.value)
+        finally:
+            api.wtime_aot_drop(ctx)
+
+    # 2. Mutable auxiliary table (table 1): worker table.set must not leak to parent or subsequent pooled workers.
+    mut_wat = """(module
+      (import "env" "dispatch" (func $dispatch (param i32) (result i32)))
+      (memory 1)
+      (type $fn (func (result i32)))
+      (type $worker (func (param i32 i32 i32 i32) (result i32)))
+      (table $workers 2 funcref)
+      (table $aux 2 funcref)
+      (elem (table $workers) (i32.const 0) func $worker_mut)
+      (elem (table $aux) (i32.const 0) func $f0 $f1)
+      (elem declare func $f1)
+      (func $f0 (type $fn) (i32.const 10))
+      (func $f1 (type $fn) (i32.const 20))
+      (func $worker_mut (type $worker) (param $mut i32) (param i32) (param i32) (param i32) (result i32)
+        (local $before i32)
+        (local.set $before (call_indirect $aux (type $fn) (i32.const 0)))
+        (if (local.get $mut) (then (table.set $aux (i32.const 0) (ref.func $f1))))
+        (i32.add (i32.mul (local.get $before) (i32.const 100))
+                 (call_indirect $aux (type $fn) (i32.const 0))))
+      (func (export "run") (param i32) (result i32)
+        (i32.add (i32.mul (call $dispatch (i32.const 0)) (i32.const 100))
+                 (call_indirect $aux (type $fn) (i32.const 0)))))"""
+    mut_wasm = encode(conf, tmp, "pure-worker-mut", mut_wat)
+    mut_so = tmp / "pure-worker-mut.so"
+    run([aot, str(mut_wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(mut_so)])
+    mut_api = load_lib(mut_so)
+    mut_seen: list[int] = []
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, ptr, ptr, ctypes.c_uint32, word, word, out)
+    def mut_host(user, active, index, token, value, result):
+        for flag in (1, 0, 1, 0):
+            a = args_t(flag, 0, 0, 0)
+            ans, tr = word(0), byte(0)
+            st = mut_api.wtime_aot_call_pure_worker(active, 0, a, ctypes.byref(ans), ctypes.byref(tr))
+            assert st == 0, (flag, st, tr.value)
+            mut_seen.append(ans.value & 0xFFFFFFFF)
+        result[0] = 7
+        return 0
+
+    mut_ctx = mut_api.wtime_aot_new(None, mut_host, 0, ctypes.byref(byte()))
+    assert mut_ctx
+    try:
+        ans, tr = word(0), byte(0)
+        st = mut_api.wtime_aot_call_export(mut_ctx, b"run", 3, 0, ctypes.byref(ans), ctypes.byref(tr))
+        assert st == 0, (st, tr.value)
+        assert mut_seen == [1020, 1010, 1020, 1010], mut_seen
+        assert (ans.value & 0xFFFFFFFF) == 710, ans.value
+    finally:
+        mut_api.wtime_aot_drop(mut_ctx)
+
+
+def check_flags_of_joined_conditions(aot: str, conf: str, tmp: Path) -> None:
+    """The block after `a == 5 || b == 7` is reached with the flags of either comparison, so it compares b with 7 again."""
+    wat = """(module (memory 1)
+     (func $f (param $n i32) (result i32) (local $r i32) (local $a i32) (local $b i32) (local $i i32)
+      (block $done
+      (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $a (i32.and (i32.shr_u (local.get $i) (i32.const 4)) (i32.const 31)))
+        (local.set $b (i32.and (local.get $i) (i32.const 15)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $l (i32.eqz (i32.or (i32.eq (local.get $a) (i32.const 5)) (i32.eq (local.get $b) (i32.const 7)))))
+        (if (i32.lt_u (local.get $b) (i32.const 7)) (then (local.set $r (i32.add (local.get $r) (i32.const 1))) (br $l)))
+        (if (i32.gt_u (local.get $b) (i32.const 7)) (then (local.set $r (i32.add (local.get $r) (i32.const 100))) (br $l)))
+        (local.set $r (i32.add (local.get $r) (i32.const 10000)))
+        (br $l)))
+      (local.get $r))
+     (func $g (param $n i32) (result i32) (local $r i32) (local $a i32) (local $b i32) (local $i i32)
+      (block $done
+      (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $a (i32.and (i32.shr_u (local.get $i) (i32.const 4)) (i32.const 31)))
+        (local.set $b (i32.and (local.get $i) (i32.const 15)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $l (i32.and (i32.ne (local.get $a) (i32.const 5)) (i32.ne (local.get $b) (i32.const 7))))
+        (if (i32.lt_u (local.get $b) (i32.const 7)) (then (local.set $r (i32.add (local.get $r) (i32.const 1))) (br $l)))
+        (local.set $r (i32.add (local.get $r) (i32.const 10000)))
+        (br $l)))
+      (local.get $r))
+     (func (export "run") (param i32) (result i32) 
+       (i32.xor (call $f (i32.mul (local.get 0) (i32.const 10))) (i32.mul (call $g (i32.mul (local.get 0) (i32.const 10))) (i32.const 77)))))"""
+    wasm = encode(conf, tmp, "joined-flags", wat)
+    counts = tmp / "joined-flags.counts"
+    whole = ["--guard-pages", "--whole-program"]
+    for tag, flags in (("count", [*whole, "--count-blocks", str(counts)]), ("pgo", [*whole, "--block-counts", str(counts)]), ("plain", [])):
+        so = tmp / f"joined-flags-{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        assert run_library(so, (1, 3, 17, 64, 500)) == [760000, 1520000, 14585436, 43506040, 304507208], tag
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4221,6 +5166,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_pr4_moves_flags_writes(aot, conf, tmp)
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_dead_try_table(aot, conf, tmp)
         check_dead_vector_block(aot, conf, tmp)
@@ -4239,6 +5185,14 @@ def main() -> int:
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
         check_inline_wide_multivalue(aot, conf, tmp)
+        check_flags_of_joined_conditions(aot, conf, tmp)
+        check_pure_worker_pool(aot, conf, tmp)
+        check_pgo_fold_cmp_reuse_and_lea(aot, conf, tmp)
+        check_symbolic_implication_and_u32_bounds(aot, conf, tmp)
+        check_stack_param_no_store_and_leaf_wide(aot, conf, tmp)
+        check_inc_nonzero_adc(aot, conf, tmp)
+        check_split_bare_returns(aot, conf, tmp)
+        check_hoist_loop_stack_param(aot, conf, tmp)
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
