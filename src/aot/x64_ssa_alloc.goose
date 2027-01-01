@@ -711,9 +711,14 @@ fn ssa_lower_lea(s: Ssa&, b: i64, v: i64) {
     ssa_finish(s, b, SO_LEA, v, u);
 }
 
-// Where result k of a function with a register entry is, if those that do not fit into registers start at `rest`.
-fn ssa_result_place(s: const Ssa&, v: i64, k: i64, rest: i64) -> i64 {
-    if s.values[v].ty == ST_V128 { return LOC_XMM; }
+// Where result k of a function with a register entry is, if those that do not fit into registers start at `rest`. Vectors
+// are in XMM0 and up in their order.
+fn ssa_result_place(m: const wdec::Module&, ty: wtype::SubTypeRec, k: i64, rest: i64) -> i64 {
+    if ssa_kind(m.val_types[ty.start2 + k]) == ST_V128 {
+        var before: i64 = 0;
+        for i in 0..k { if ssa_kind(m.val_types[ty.start2 + i]) == ST_V128 { before += 1; } }
+        return LOC_XMM + before;
+    }
     return if k < SSA_RESULTS.len { SSA_RESULTS[k] as i64 } else { rest + (k - SSA_RESULTS.len) * 8 };
 }
 
@@ -774,8 +779,9 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
     var res_xmm: u16 = 0;
     if fast {
         for k in 0..ty.len2 {
-            if ssa_kind(m.val_types[ty.start2 + k]) == ST_V128 { res_xmm |= 1; }
-            else if k < SSA_RESULTS.len { res_gpr |= (1 as u32) << (SSA_RESULTS[k] as! u32); }
+            let to = ssa_result_place(m, ty, k, LOC_OUT);
+            if to < 16 { res_gpr |= (1 as u32) << (to as! u32); }
+            else if to < LOC_OUT { res_xmm |= (1 as u16) << ((to - LOC_XMM) as! u32); }
         }
     }
     let defs = s.ra_defs.len;
@@ -785,7 +791,7 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
         if !s.values[r].live { continue; }
         let k = s.values[r].b;
         s.ra_at[r] = s.ra_code.len;
-        let to = if fast { ssa_result_place(s, r, k, LOC_OUT + words * 8) } else { LOC_OUT + (width - ssa_width(m, ty.start2, k + 1)) * 8 };
+        let to = if fast { ssa_result_place(m, ty, k as i64, LOC_OUT + words * 8) } else { LOC_OUT + (width - ssa_width(m, ty.start2, k + 1)) * 8 };
         s.ra_defs.push(SsaDef { value: r as! i32, fixed: to as! i32, .. });
     }
     // A call can stop the program, which later loads may not do first.
@@ -1136,7 +1142,8 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             s.ra_code[s.ra_code.len - 1].tail = f as! i32;
         } else if term == SO_RET {
             let u = ssa_begin(s);
-            for k in 0..s.results { ssa_emit_use(s, s.args[c + k], USE_ANY, ssa_result_place(s, s.args[c + k], k, LOC_BACK)); }
+            let own = m.subtypes[m.functions[s.body]];
+            for k in 0..s.results { ssa_emit_use(s, s.args[c + k], USE_ANY, ssa_result_place(m, own, k, LOC_BACK)); }
             ssa_finish(s, b, term, -1, u);
         } else { ssa_finish(s, b, term, -1, s.ra_uses.len); }
         s.blocks[b].to = s.ra_code.len * 4;

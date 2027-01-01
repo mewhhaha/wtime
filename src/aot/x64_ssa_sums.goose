@@ -186,8 +186,10 @@ fn ssa_order_sum(s: Ssa&, b: i64, v: i64, end: i64) {
         let o = inner[made - 1 - k] as i64;
         let x = if left[k] <= -2 { inner[made + 1 + left[k]] } else { left[k] };
         let y = if right[k] <= -2 { inner[made + 1 + right[k]] } else { right[k] };
-        s.values[o].a = x;
-        s.values[o].b = y;
+        // Instructions take constants on the right.
+        let turn = ssa_is_const(s, x);
+        s.values[o].a = if turn { y } else { x };
+        s.values[o].b = if turn { x } else { y };
         s.values[o].zero = op == 0x6A || op == 0x73 || op == 0x85 && s.values[x].zero && s.values[y].zero;
         s.sum_of[o] = if k == made - 1 { -1 } else { v as! i32 };
         s.ready[o] = ssa_ready_of(s, b, o);

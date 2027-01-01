@@ -22,9 +22,11 @@ import aot.x64_tables;
 //                    where that decides a branch or moves a loop test to the end
 //   3. ssa_analyze   order, dominators, loops and estimated frequencies
 //   4. ssa_fill      Wasm instructions become values, each computed once
-//   5. ssa_sink      loads move to the branch that needs them
-//   6. ssa_order_sums decides in which order the parts of long sums are added
-//   7. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
+//   5. ssa_views     vectors that only carry two numbers, such as the start and
+//                    length of an array, become two numbers
+//   6. ssa_sink      loads move to the branch that needs them
+//   7. ssa_order_sums decides in which order the parts of long sums are added
+//   8. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
 //      the machine code
 // A function that uses something this file does not know is left to the
 // one-pass generator in x64_vreg.goose. Both follow the same register ABI.
@@ -377,8 +379,8 @@ fn ssa_kind(vt: wtype::ValType) -> u8 {
     }
 }
 
-// Whether calls to a function of this type pass everything in registers and stack words. A vector can only be the one result.
-// In a library, results after the first seven are stack words above those of the arguments.
+// Whether calls to a function of this type pass everything in registers and stack words. Results after the first seven are
+// stack words above those of the arguments, and then none of them can be a vector.
 fn ssa_signature(m: const wdec::Module&, ty: wtype::SubTypeRec, limit: i64) -> bool {
     if ty.len1 > (if limit > 7 { limit } else { 32 }) || ty.len2 > limit { return false; }
     var vectors: i64 = 0;
@@ -389,7 +391,7 @@ fn ssa_signature(m: const wdec::Module&, ty: wtype::SubTypeRec, limit: i64) -> b
     }
     for i in 0..ty.len2 {
         let k = ssa_kind(m.val_types[ty.start2 + i]);
-        if k == 9 || k == ST_V128 && ty.len2 > 1 { return false; }
+        if k == 9 || k == ST_V128 && ssa_rest(ty.len2) > 0 { return false; }
     }
     return vectors <= SSA_VECTORS;
 }
@@ -1324,7 +1326,6 @@ fn ssa_const(s: Ssa&, x: u64) -> i64 { return ssa_pure(s, SO_CONST, ST_INT, x >>
 
 // The place of the upper half of a vector constant. Zero has the first one.
 fn ssa_wide(s: Ssa&, x: u64) -> i64 {
-    if s.wides.len == 0 { s.wides.push(0); }
     for w, i in s.wides { if w == x { return i; } }
     s.wides.push(x);
     return s.wides.len - 1;
@@ -1713,6 +1714,17 @@ fn ssa_reversed(s: const Ssa&, op: u16, a: i64, b: i64) -> i64 {
     return -1;
 }
 
+// The number of 16 bits whose two bytes `a | b` exchanges, or -1.
+fn ssa_exchanged16(s: const Ssa&, a: i64, b: i64) -> i64 {
+    for side in 0..2 {
+        let up = ssa_under(s, if side == 0 { a } else { b }, 0x74, 8);
+        let x = ssa_under(s, if side == 0 { b } else { a }, 0x76, 8);
+        if up < 0 || x < 0 || ssa_under(s, up, 0x71, 255) != x { continue; }
+        if s.values[x].op == 0x2F || s.values[x].op == 0x33 { return x; }
+    }
+    return -1;
+}
+
 // a - b where one contains the other, such as the length of data[at..at + 64], or -1.
 fn ssa_difference(s: Ssa&, add: u16, a: i64, b: i64) -> i64 {
     if a == b { return ssa_const(s, 0); }
@@ -1821,6 +1833,10 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         if v.op == SO_SWAP && v.zero == w32 { return ssa_same_width(s, v.a, w32); }
         return ssa_pure(s, SO_SWAP, ST_INT, w32, turned, -1, 0);
     }
+    if op == 0x72 {
+        let x = ssa_exchanged16(s, a, b);
+        if x >= 0 { return ssa_binary(s, 0x76, ssa_pure(s, SO_SWAP, ST_INT, true, x, -1, 0), ssa_const(s, 16)); }
+    }
     if k == 0 || k == 8 || k == 9 {
         let v = ssa_masked(s, a, b, w32);
         if v >= 0 { return v; }
@@ -1898,6 +1914,12 @@ fn ssa_place(s: const Ssa&, disp: i64) -> bool, i64 {
     let near = disp - s.far;
     if near >= -(1 << 29) && near < 1 << 29 { return true, near - SSA_FAR_ZERO; }
     return false, 0;
+}
+
+// Whether `more` bytes, at most 15, can be added to the displacement of an access.
+fn ssa_reaches_on(s: const Ssa&, disp: i64, more: i64) -> bool {
+    let to = disp + more;
+    return if disp < -(SSA_FAR_ZERO / 2) { to < -(SSA_FAR_ZERO / 2) } else { ssa_fits(to) && (s.far == 0 || to < 0x7FFF0000) };
 }
 
 // Splits an address into index << scale + disp. The parts of an address of 32 bits
@@ -2279,6 +2301,19 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
     if op >= 0xFD00 { ssa_simd_value(s, ins); return; }
     // The other operations take and give one value.
     let x = ssa_pop(s);
+    if op >= 0xC0 && op <= 0xC3 {
+        // Bytes that were just read can be read with their sign.
+        let y = s.values[x];
+        let narrow = op == 0xC0 || op == 0xC2;
+        if (if narrow { y.op == 0x2D || y.op == 0x31 } else { y.op == 0x2F || y.op == 0x33 }) && y.scale == 0 {
+            for l in s.loads {
+                if l.value != x || l.op != y.op { continue; }
+                let signed: u16 = if narrow { 0x2C } else { 0x2E };
+                s.stack.push(ssa_load(s, if op >= 0xC2 { signed + 4 } else { signed }, SsaAddress { index: l.index, disp: l.disp, .. }));
+                return;
+            }
+        }
+    }
     var ty = ST_INT;
     if op >= 0x8B && op <= 0x91 || op >= 0xB2 && op <= 0xB6 || op == 0xBE { ty = ST_F32; }
     if op >= 0x99 && op <= 0x9F || op >= 0xB7 && op <= 0xBB || op == 0xBF { ty = ST_F64; }
@@ -2664,6 +2699,20 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     return c;
 }
 
+// The one value that all arguments of a phi are, or -1.
+fn ssa_phi_value(s: const Ssa&, phi: i64) -> i64 {
+    var one: i64 = -1;
+    for k in 0..s.values[phi].b {
+        let a = s.args[s.values[phi].a + k];
+        if a < 0 { continue; }
+        let x = ssa_find(s, a);
+        if x == phi || x == one { continue; }
+        if one >= 0 { return -1; }
+        one = x;
+    }
+    return one;
+}
+
 fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
     s.work.clear();
     s.marks.clear();
@@ -2836,17 +2885,8 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
             while phi >= 0 {
                 let next = s.values[phi].next;
                 if s.values[phi].same < 0 {
-                    var one: i64 = -1;
-                    var many = false;
-                    for k in 0..s.values[phi].b {
-                        let a = s.args[s.values[phi].a + k];
-                        if a < 0 { continue; }
-                        let x = ssa_find(s, a);
-                        if x == phi || x == one { continue; }
-                        if one >= 0 { many = true; break; }
-                        one = x;
-                    }
-                    if !many && one >= 0 { s.values[phi].same = one as! i32; changed = true; }
+                    let one = ssa_phi_value(s, phi);
+                    if one >= 0 { s.values[phi].same = one as! i32; changed = true; }
                 }
                 phi = next;
             }

@@ -81,7 +81,7 @@ fn sink_shows(s: const Ssa&, op: u16) -> bool {
 // Operations on one value that cost an instruction and cannot stop the program.
 fn sink_simple(s: const Ssa&, x: const SsaValue&) -> bool {
     if x.a < 0 || x.c >= 0 || ssa_is_const(s, x.a) { return false; }
-    if x.op == 0xA7 || x.op == 0xAC || x.op == 0xAD { return true; }
+    if x.op == 0xA7 || x.op == 0xAC || x.op == 0xAD || x.op == 0xFD1D { return true; }
     let known = x.op >= 0x46 && x.op <= 0x5A || x.op >= 0x6A && x.op <= 0x6C || x.op >= 0x71 && x.op <= 0x78 || x.op >= 0x7C && x.op <= 0x7E
         || x.op >= 0x83 && x.op <= 0x8A;
     return known && x.b >= 0 && ssa_is_const(s, x.b);

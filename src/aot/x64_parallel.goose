@@ -585,6 +585,18 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
     // Loops go through the optimizing generator, in a large program only those that are likely to take much of the time.
     let use_ssa = !library && direct_tails && ssa_program(local_a, m);
     var ssa = Ssa {};
+    // Functions with loops have a register entry even if the other generator cannot make one for their type. Only the
+    // optimizing generator calls it.
+    var reg_lbls: i64[>..] = [];
+    reg_lbls.append(fast_lbls);
+    if use_ssa {
+        for bi in 0..m.bodies.len {
+            let fidx = (m.imported_funcs as i64) + bi;
+            let ty = m.subtypes[m.functions[bi]];
+            let same = if canon[bi] >= 0 { canon[bi] as i64 } else { bi };
+            if live_funcs[same] & LIVE_LOOP != 0 && !vs_is_fast_sig(m, ty) && ssa_signature(m, ty, 5) { reg_lbls[fidx] = total_funcs + fidx; }
+        }
+    }
 
     for bi in 0..m.bodies.len {
         if (owner[bi] as i64) != piece { continue; }
@@ -673,13 +685,15 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
             if !lean { let _ = x64_lane_body(m, bi); }
         }
         let fidx = (m.imported_funcs as i64) + bi;
-        if lean && fast_lbls[fidx] >= 0 && !x64_replaces_loop(local_a, m, bi)
-            && ssa_body(ssa, local_a, m, bi, func_lbls, fast_lbls, traps, all_cold_stubs) {
+        let register = reg_lbls[fidx];
+        if lean && register >= 0 && !x64_replaces_loop(local_a, m, bi)
+            && ssa_body(ssa, local_a, m, bi, func_lbls, reg_lbls, traps, all_cold_stubs) {
             body_ids.push(bi as u32);
             body_fn_offs.push(local_a.labels[func_lbls[fidx]] as u32);
-            body_fast_offs.push(local_a.labels[fast_lbls[fidx]] as u32);
+            body_fast_offs.push(local_a.labels[register] as u32);
             continue;
         }
+        if register >= 0 && fast_lbls[fidx] < 0 { ssa_register_entry(reg_lbls, local_a, m, fidx, func_lbls[fidx], false); }
         if fast_lbls[fidx] < 0 { x64_align_entry(local_a); }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
@@ -689,8 +703,7 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
         }
         body_ids.push(bi as u32);
         body_fn_offs.push(local_a.labels[func_lbls[fidx]] as u32);
-        let fl = fast_lbls[fidx];
-        body_fast_offs.push(if fl >= 0 { local_a.labels[fl] as u32 } else { 0xFFFFFFFF });
+        body_fast_offs.push(if register >= 0 { local_a.labels[register] as u32 } else { 0xFFFFFFFF });
     }
 
     m.local_types.resize(mod_locs, wtype::ValType {});

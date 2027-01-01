@@ -4575,7 +4575,7 @@ fn x64_merge_parallel_chunks(
         for bi in 0..m.bodies.len {
             let fidx = (m.imported_funcs as i64) + bi;
             let ty = m.subtypes[m.functions[bi]];
-            if !vs_is_fast_sig(m, ty) { continue; }
+            if !vs_is_fast_sig(m, ty) && !(a.native_program && ssa_signature(m, ty, 5)) { continue; }
             fast_lbls[fidx] = x64_new_label(a);
         }
     }
