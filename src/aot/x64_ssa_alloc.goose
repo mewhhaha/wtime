@@ -2236,6 +2236,8 @@ fn ssa_resolve(s: Ssa&) {
     for v in 0..s.values.len {
         let i = s.ra_first[v];
         if i < 0 || !s.ra_slotted[v] || s.values[v].op == SO_MOVI { continue; }
+        // A parameter arriving on the stack already lives in its immutable caller slot.
+        if ssa_on_stack(s, v) { s.ra_stored[v] = true; continue; }
         let def_freq = s.blocks[s.values[v].bb].freq;
         if bare_cut > 0 && s.blocks[s.values[v].bb].from < bare_cut && (s.ra_frame_freq < s.blocks[0].freq * 0.95 || s.ra_out_cost[v] < def_freq + bare_bonus) { continue; }
         if s.ra_intervals[i].reg >= 0 && s.ra_out_cost[v] >= def_freq { s.ra_stored[v] = true; }
