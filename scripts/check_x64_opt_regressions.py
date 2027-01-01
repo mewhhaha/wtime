@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import struct
 import sys
@@ -4193,6 +4194,63 @@ def check_known_branches(aot: str, conf: str, tmp: Path, seeds: range = range(6)
         assert answers[0] == answers[1] == answers[2], (seed, answers)
 
 
+def check_plain_heights(aot: str, conf: str, tmp: Path) -> None:
+    # Blocks that start and end at one stack height save no stack pointer: not
+    # with a handler, throw, tail call or code out of reach among them either,
+    # after a function that returns early was inlined.
+    wasm = encode(conf, tmp, "plain-heights", """(module (memory 1) (tag $t (param i32))
+        (func $last (param i32) (param i32) (result i32) (i32.mul (local.get 0) (local.get 1)))
+        (func $early (param i32) (result i32)
+          (if (i32.and (local.get 0) (i32.const 1)) (then (return (i32.add (local.get 0) (i32.const 1)))))
+          (i32.or (local.get 0) (i32.const 1)))
+        (func $f (param $n i32) (result i32) (local $i i32) (local $s i32)
+          (block $done
+            (loop $next
+              (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+              (local.set $i (call $early (local.get $i)))
+              (block $after
+                (block $caught (result i32)
+                  (try_table (catch $t $caught)
+                    (if (i32.eq (i32.rem_u (local.get $i) (i32.const 5)) (i32.const 3)) (then (throw $t (local.get $i))))
+                    (local.set $s (i32.add (local.get $s) (i32.add (local.get $i) (i32.const 1))))
+                    (br $after))
+                  (unreachable))
+                (local.set $s (i32.xor (i32.mul (local.get $s) (i32.const 31)))))
+              (block (br 0) (block (loop (br 0)) (br_if 1 (i32.const 2))) (if (i32.const 1) (then) (else (nop))))
+              (br_if $next (i32.and (local.get $i) (i32.const 1)))
+              (if (i32.gt_u (local.get $i) (i32.const 40)) (then (throw $t (local.get $s))))
+              (br $next)))
+          (if (i32.eq (local.get $n) (i32.const 7)) (then (return_call $last (local.get $s) (local.get $n))))
+          (local.get $s))
+        (func (export "_start") (if (i32.eqz (call $run (i32.load (i32.const 0)))) (then (unreachable))))
+        (data (i32.const 0) "\\09")
+        (func $run (export "run") (param i32) (result i32)
+          (block $h (result i32) (try_table (catch $t $h) (return (call $f (local.get 0)))) (unreachable))))""")
+    answers = []
+    for flag in ("--guard-pages", "--baseline"):
+        so = tmp / f"plain-heights{flag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", flag, "-o", str(so)])
+        answers.append(run_library(so, (0, 1, 3, 7, 9, 41, 50)))
+    assert answers[0] == answers[1], answers
+
+    def total(n: int) -> int:
+        s = i = 0
+        while i < n:
+            i += 1
+            s = (s * 31 ^ i if i % 5 == 3 else s + i + 1) & 0xFFFFFFFF
+            if i % 2 == 0 and i > 40:
+                return s
+        return (s * n if n == 7 else s) & 0xFFFFFFFF
+
+    assert [a & 0xFFFFFFFF for a in answers[0]] == [total(n) for n in (0, 1, 3, 7, 9, 41, 50)], answers
+    exe = tmp / "plain-heights"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    run([str(exe)])
+    asm = run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", str(exe)]).stdout
+    saves = re.findall(r"mov +%rsp,-0x[0-9a-f]+\(%rbp\)", asm)
+    assert len(saves) <= 4, saves  # two for each handler, where it was ten
+
+
 def check_value_below_branch(aot: str, conf: str, tmp: Path) -> None:
     # The value 0 is below a constant that a jump, or a branch that is decided, leaves on the stack.
     jump = "(block (i32.const 1) (br 0))"
@@ -5427,6 +5485,7 @@ def main() -> int:
         check_library_boundaries(aot, conf, tmp)
         check_library_results(aot, conf, tmp)
         check_known_branches(aot, conf, tmp)
+        check_plain_heights(aot, conf, tmp)
         check_value_below_branch(aot, conf, tmp)
         check_kept_float(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)

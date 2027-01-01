@@ -4,6 +4,13 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- x64 functions with exception handlers, throws or tail calls no longer save
+  the stack pointer at every block after a smaller function was inlined into
+  them, unless a branch leaves values behind. Scriptw programs with generators,
+  async functions or linked objects run 7 to 9% fewer instructions.
+
 ## [0.18.63] - 2027-01-01
 
 ### Changed
