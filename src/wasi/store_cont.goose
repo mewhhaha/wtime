@@ -484,7 +484,14 @@ fn fiber_throw(fs: const FiberStore&, f: u8[:], tag: u64, data: const u8[:]) -> 
     if tag >= (fs.tags.len as u64) { return 1; }
     let ty = fs.tags[tag as i64];
     if data.len < ty.words*8 || ty.bytes > 65520 { return 1; }
+    // Follow the allocator of the generated code, store_exn_alloc.
     var ptr = binary::u64le(f,472);
+    if ptr != 0 {
+        var last: u8[4] = [0;4];
+        if native_store_sync_page(last,(ptr+4) as i64,0) != 0 { return 1; }
+        let size = binary::u32le(last,0);
+        if (size&2) == 0 { ptr += (size&0xfffffff0) as u64; }
+    }
     if ptr == 0 || ptr+(ty.bytes as u64) > binary::u64le(f,480) {
         let page = native_store_heap(65536);
         if page <= 0 { return 12; }
@@ -495,11 +502,13 @@ fn fiber_throw(fs: const FiberStore&, f: u8[:], tag: u64, data: const u8[:]) -> 
     }
     var record: u8[>..] = [];
     record.resize(ty.bytes,0);
-    put64(record,0,tag);
+    put64(record,0,tag|((ty.bytes as u64)<<32));
     for i in ty.words { put64(record,fs.offsets[ty.offsets+i],binary::u64le(data,i*8)); }
     if native_store_sync_page(record,ptr as i64,1) != 0 { return 1; }
-    put64(f,472,ptr+(ty.bytes as u64));
-    let _ = native_store_sync_page(f[472..480],(binary::u64le(f,464)+8) as i64,1);
+    put64(f,472,ptr);
+    var end: u8[8] = [0;8];
+    put64(end,0,ptr+(ty.bytes as u64));
+    let _ = native_store_sync_page(end,(binary::u64le(f,464)+8) as i64,1);
     put64(f,128,ptr);
     return 255;
 }

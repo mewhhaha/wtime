@@ -4,13 +4,24 @@ import types.types;
 import decode.module;
 import aot.store_layout;
 
-// Like the original native ABI, each tagged instance has a demand-paged
-// 4 MiB arena. Its first word tracks used bytes. A nonzero exception
-// reference is the record offset from the arena base, including the header.
-// Mutable globals and tables can keep old exceptions across calls and a
-// worker can copy the used prefix without relocating any references.
+// Each tagged instance has a demand-paged arena. Its first word tracks
+// used bytes. A nonzero exception reference is the record offset from the
+// arena base, including the header. A record starts with its tag and size.
+// No guest code runs between a throw and its catch, so a throw writes its
+// record behind the used bytes without adding it to them. Only a catch that
+// gives the guest a reference does that. Mutable globals and tables can keep
+// these records across calls, so they stay, and a worker can copy the used
+// prefix without relocating any references.
 let NATIVE_EXN_BYTES: u32 = 4194304;
+let NATIVE_EXN_CAPTURED_BYTES: u32 = 268435456;
 let NATIVE_EXN_HEADER: u32 = 16;
+
+fn native_exn_bytes(m: const wdec::Module&) -> u32 {
+    for c in m.catches { if (c.kind&1) != 0 { return NATIVE_EXN_CAPTURED_BYTES; } }
+    return NATIVE_EXN_BYTES;
+}
+
+fn native_exn_header(tag: u32, size: i32) -> u64 { return (tag as u64)|((size as u64)<<32); }
 
 fn native_exn_words(m: const wdec::Module&, index: u32, words: i32[>..]&) -> i32 {
     let tag,_ = wdec::mod_tag_type(m,index);
@@ -40,5 +51,5 @@ fn native_globals_bytes(m: const wdec::Module&) -> u64 {
 fn native_state_bytes(m: const wdec::Module&) -> u64 {
     let bytes = native_globals_bytes(m);
     if m.tags.len == 0 { return bytes; }
-    return bytes+NATIVE_EXN_HEADER+NATIVE_EXN_BYTES;
+    return bytes+NATIVE_EXN_HEADER+native_exn_bytes(m);
 }

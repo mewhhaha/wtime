@@ -220,7 +220,11 @@ fn store_sha256_ni(a: X64Asm&) {
 // pointer. A caught exnref can escape to a global, table or another
 // instance, so keep the zero-filled 64 KiB slabs until Store teardown.
 // The first word links to the previous slab. Records are 16-byte aligned.
+// The state points to the last one. Its space is free again if store_caught
+// has marked it so, and otherwise the next record follows it.
 fn store_exn_alloc(a: X64Asm&) {
+    let free = x64_new_label(a);
+    let slab = x64_new_label(a);
     let fits = x64_new_label(a);
     let fail = x64_new_label(a);
     x64_mov_rr(a,false,RDX,RDX);
@@ -229,10 +233,19 @@ fn store_exn_alloc(a: X64Asm&) {
     x64_cmp_ri(a,false,RDX,65536-16);
     x64_jcc(a,CC_A,fail);
     x64_mov_rm(a,true,RAX,RDI,472);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_E,slab);
+    x64_mov_rm(a,false,RCX,RAX,4);
+    a.code.append([0xf6,0xc1,0x02]); // test cl,2
+    x64_jcc(a,CC_NE,free);
+    a.code.append([0x83,0xe1,0xf0]); // and ecx,-16
+    x64_add_rr(a,true,RAX,RCX);
+    x64_bind(a,free);
     x64_mov_rm(a,true,RCX,RDI,480);
     x64_sub_rr(a,true,RCX,RAX);
     x64_cmp_rr(a,true,RDX,RCX);
     x64_jcc(a,CC_BE,fits);
+    x64_bind(a,slab);
     x64_push(a,RDI);
     x64_push(a,RSI);
     x64_push(a,RDX);
@@ -258,8 +271,9 @@ fn store_exn_alloc(a: X64Asm&) {
     x64_add_ri(a,true,RAX,16);
     x64_bind(a,fits);
     x64_mov_mr(a,false,RAX,0,RSI);
+    x64_mov_mr(a,false,RAX,4,RDX);
+    x64_mov_mr(a,true,RDI,472,RAX);
     x64_add_rr(a,true,RDX,RAX);
-    x64_mov_mr(a,true,RDI,472,RDX);
     // Keep an extent in each slab. A partially filled page can outlive
     // the active allocation cursor when the next tag needs more space.
     x64_mov_rm(a,true,RCX,RDI,464);

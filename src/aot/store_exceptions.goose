@@ -53,6 +53,17 @@ fn store_throw(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     x64_jmp(a,handler);
 }
 
+// The second word of a record holds its size, and in the low bits whether a
+// reference to it exists (1) or nothing needs it any more (2). The allocator
+// uses the space of its last record again in the second case. The host sets
+// the first bit for the records that it keeps.
+fn store_caught(a: X64Asm&, captured: bool) {
+    if captured { a.code.append([0x80,0x48,0x04,0x01]); return; } // or byte [rax+4],1
+    a.code.append([0xf6,0x40,0x04,0x01]); // test byte [rax+4],1
+    a.code.append([0x75,0x04]);           // jne +4
+    a.code.append([0x80,0x48,0x04,0x02]); // or byte [rax+4],2
+}
+
 // Each matching arm transfers to an enclosing label. Restore the
 // protected stack height before pushing the payload, so no operands
 // from the failed call or earlier instructions in the try escape.
@@ -71,6 +82,7 @@ fn store_catch(a: X64Asm&, m: const wdec::Module&, c: wdec::CatchRec,
     }
     x64_xor_rr(a,false,RCX,RCX);
     x64_mov_mr(a,true,RDX,128,RCX);
+    store_caught(a,(c.kind&1) != 0);
     x64_mov_rm(a,true,RSP,RBP,slot);
     if c.has_tag {
         let tag,_ = wdec::mod_tag_type(m,c.tag);

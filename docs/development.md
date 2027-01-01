@@ -840,7 +840,10 @@ disk cache implementation. Each cache key includes the target and
 compiler build, and the loader checks the ELF machine before reuse.
 The ARM64 Store compiler generates exception handlers and uses linked
 tag IDs in the Store. The host retains exception records across calls in
-64 KiB slabs. `check_arm_runner.py` exchanges three exception commands
+64 KiB slabs. A catch marks the record that it ends with (`store_caught`), and
+the next one takes its place, unless the guest or the host has a reference.
+`check_exceptions.py` keeps, rethrows and drops records in random order.
+`check_arm_runner.py` exchanges three exception commands
 between both compilers and hosts. The third command holds
 a managed object in a saved exception while allocating 64 MiB of arrays.
 It checks both the saved payload and the last array after rethrowing.
