@@ -59,7 +59,7 @@ const SO_CHECK: u16 = 18;  // stops the program unless a is below the length of 
 const SO_CLEAR: u16 = 19;  // makes c bytes at index a zero, 4 to 128
 const SO_SWAP: u16 = 20;   // a with its bytes in reverse order, or the lower four of them if zero is set
 const SO_RECORD: u16 = 22; // the address of a part of `tables`, minus c. The upper half of imm is its start, the lower one its length
-const SO_BORROW: u16 = 21; // a minus the highest bit of b, or plus that bit if scale is 1
+const SO_BORROW: u16 = 21; // a minus the highest bit of b, or plus that bit if scale is 1. With scale 2, a + 1, or 1 if that is 0
 const SO_CAS: u16 = 23;    // inline lock cmpxchg [base + a<<scale + imm], c with old in b/RAX
 
 const ST_INT: u8 = 0;

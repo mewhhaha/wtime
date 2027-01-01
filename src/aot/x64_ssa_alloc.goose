@@ -689,7 +689,39 @@ fn ssa_lower_borrow(s: Ssa&, b: i64, v: i64, w32: bool) -> bool {
         let p = if side == 0 { x.a } else { x.b };
         let y = s.values[q];
         if y.op != (if w32 { 0x76 } else { 0x88 }) || !ssa_is_const(s, y.b) || s.values[y.b].imm != (if w32 { 31 } else { 63 })
-            || ssa_is_const(s, y.a) || ssa_is_const(s, p) || !ssa_absorb(s, b, q) { continue; }
+            || ssa_is_const(s, y.a) || ssa_is_const(s, p) || !ssa_absorb(s, b, q) {
+            // Fold `t + (t == 0)` where `t = x + 1` (non-zero wrapping counter) into `add d, 1; adc d, 0`.
+            if adds && w32 && y.op == 0x46 && y.uses == 1 && y.bb == b && !y.folded
+                && ((y.a == p && ssa_is_const(s, y.b) && s.values[y.b].imm == 0)
+                    || (y.b == p && ssa_is_const(s, y.a) && s.values[y.a].imm == 0))
+                && s.ra_at[q] >= 0 && s.ra_code[s.ra_at[q]].op != 0 {
+                let pv = s.values[p];
+                if pv.op == 0x6A && pv.uses == 2 && pv.bb == b && !pv.folded
+                    && s.ra_at[p] >= 0 && s.ra_code[s.ra_at[p]].op == 0x6A {
+                    var orig: i64 = -1;
+                    if ssa_is_const(s, pv.b) && (s.values[pv.b].imm & 0xFFFFFFFF) == 1 && !ssa_is_const(s, pv.a) && !s.values[pv.a].folded {
+                        orig = pv.a;
+                    } else if ssa_is_const(s, pv.a) && (s.values[pv.a].imm & 0xFFFFFFFF) == 1 && !ssa_is_const(s, pv.b) && !s.values[pv.b].folded {
+                        orig = pv.b;
+                    }
+                    if orig >= 0 && ssa_absorb(s, b, q) {
+                        s.values[p].uses = 1;
+                        if ssa_absorb(s, b, p) {
+                            s.values[v].op = SO_BORROW;
+                            s.values[v].scale = 2;
+                            s.values[v].imm = 31;
+                            s.values[v].a = orig as! i32;
+                            s.values[v].b = -1;
+                            let u = ssa_begin(s);
+                            ssa_emit_use(s, orig, USE_ANY);
+                            ssa_finish(s, b, SO_BORROW, v, u);
+                            return true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         s.values[v].op = SO_BORROW;
         s.values[v].scale = if adds { 1 } else { 0 };
         s.values[v].imm = if w32 { 31 } else { 63 };

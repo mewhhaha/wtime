@@ -4455,6 +4455,41 @@ def check_split_bare_returns(aot: str, conf: str, tmp: Path) -> None:
                 assert insns and not insns[0].startswith("push"), f"{name} should have bare entry (no leading push):\n{asm}"
 
 
+def check_inc_nonzero_adc(aot: str, conf: str, tmp: Path) -> None:
+    # (x + 1) + ((x + 1) == 0) in either operand order folds to add + adc and wraps 0xffffffff -> 1.
+    wasm = encode(conf, tmp, "inc-nonzero-adc", """(module
+        (memory 1)
+        (func $inc_a (param i32 i32) (result i32) (local i32 i32)
+          (loop $lp
+            (local.tee 2 (i32.add (local.get 0) (i32.const 1)))
+            (i32.eqz)
+            (local.get 2)
+            (i32.add)
+            (local.set 0)
+            (br_if $lp (i32.lt_u (local.tee 3 (i32.add (local.get 3) (i32.const 1))) (local.get 1))))
+          (local.get 0))
+        (func $inc_b (param i32 i32) (result i32) (local i32 i32)
+          (loop $lp
+            (local.tee 2 (i32.add (i32.const 1) (local.get 0)))
+            (local.get 2)
+            (i32.eqz)
+            (i32.add)
+            (local.set 0)
+            (br_if $lp (i32.lt_u (local.tee 3 (i32.add (local.get 3) (i32.const 1))) (local.get 1))))
+          (local.get 0))
+        (func (export "run") (param i32) (result i32)
+          (if (i32.eq (local.get 0) (i32.const 0)) (then (return (call $inc_a (i32.const 0) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 1)) (then (return (call $inc_a (i32.const -2) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 2)) (then (return (call $inc_a (i32.const -1) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 3)) (then (return (call $inc_b (i32.const -1) (i32.const 1)))))
+          (call $inc_b (local.get 0) (i32.const 1))))""")
+    so = tmp / "inc-nonzero-adc.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "-o", str(so)])
+    assert run_library(so, [0, 1, 2, 3, -1, -2, 41]) == [1, 4294967295, 1, 1, 1, 4294967295, 42]
+    dis = subprocess.check_output(["objdump", "-d", str(so)], text=True)
+    assert "\tadc " in dis or "\tadc\t" in dis, "expected add+adc for non-zero increment"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4484,6 +4519,7 @@ def main() -> int:
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
         check_inline_wide_multivalue(aot, conf, tmp)
+        check_inc_nonzero_adc(aot, conf, tmp)
         check_split_bare_returns(aot, conf, tmp)
         check_hoist_loop_stack_param(aot, conf, tmp)
         check_vector_args(aot, conf, tmp)
