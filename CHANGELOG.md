@@ -36,6 +36,10 @@ All notable changes to `wtime` are documented in this file.
   tables that the module never changes. With `--spectre-mitigations` each call
   still gets fresh memory.
 
+- Standalone ARM64 programs reserve as much address space as the maximum of their
+  64-bit memory says, up to 8 TiB as on x64. The limit was 64 GiB. Programs by
+  goosew with sparse stacks can thus use more than 64 MiB for each.
+
 ### Fixed
 
 - Optimized x64 code with more values than registers could overwrite a

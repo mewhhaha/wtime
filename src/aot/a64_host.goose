@@ -730,7 +730,9 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool,
         let mem = m.memories[0];
         let shift = mem.page_size_log2;
         limit = if mem.index_type == wtype::IndexType.I64 {
-            if library { 1 << 44 } else { 1 << 36 }
+            // goosew partitions memory64 into fixed regions, so a program can ask
+            // for a large range with its own maximum, as on x64.
+            if library { 1 << 44 } else if mem.limits.has_max { 1 << 43 } else { 1 << 36 }
         } else if shift == 0 { 0xffffffff } else { 4294967296 };
         if mem.limits.has_max && mem.limits.max < (limit>>shift) { limit = mem.limits.max<<shift; }
         if mem.limits.min > (limit>>shift) { return false; }
