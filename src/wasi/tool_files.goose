@@ -55,6 +55,11 @@ fn read_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],
     return 0;
 }
 
+fn cache_entry_leaves(dir: const u8[:], key: const u8[:], name: const u8[:], slot: i64, lanes: i64, out: u8[>..]&) -> i64 {
+    let _ = dir; let _ = key; let _ = name; let _ = slot; let _ = lanes; let _ = out;
+    return -1;
+}
+
 fn publish_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],
                        art: const u8[:], sha: const u8[:], msg: u8[>..]&) -> bool {
     let _ = dir; let _ = key; let _ = name; let _ = art; let _ = sha; let _ = msg;

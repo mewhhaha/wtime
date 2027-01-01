@@ -1289,6 +1289,7 @@ fn x64_require_isa(a: X64Asm&, fail: i64) {
 // Probe optional CPU features beyond baseline x86-64-v2 and save bitmask in [R15 + HW_CAPS_SLOT]:
 //   bit 0 (1): PCLMULQDQ
 //   bit 1 (2): AVX2 + OSXSAVE + XGETBV(0) XMM/YMM
+//   bit 3 (8): SHA
 // Call right after x64_require_isa before entering guest code. Clobbers RAX, RBX, RCX, RDX, RSI, RDI.
 fn x64_probe_hw_caps(a: X64Asm&) {
     x64_xor_rr(a, false, RDI, RDI);
@@ -1297,6 +1298,7 @@ fn x64_probe_hw_caps(a: X64Asm&) {
     x64_mov_rr(a, false, RSI, RAX);
     let l_done = x64_new_label(a);
     let l_no_pclmul = x64_new_label(a);
+    let l_no_sha = x64_new_label(a);
     x64_cmp_ri(a, false, RSI, 1);
     x64_jcc(a, CC_B, l_done);
     x64_mov_ri32(a, RAX, 1);
@@ -1307,18 +1309,23 @@ fn x64_probe_hw_caps(a: X64Asm&) {
     x64_bind(a, l_no_pclmul);
     x64_cmp_ri(a, false, RSI, 7);
     x64_jcc(a, CC_B, l_done);
+    x64_mov_rr(a, false, RSI, RCX);
+    x64_mov_ri32(a, RAX, 7);
+    x64_xor_rr(a, false, RCX, RCX);
+    a.code.append([0x0f, 0xa2]); // cpuid(7, 0)
+    x64_test_ri(a, false, RBX, 0x20000000); // EBX bit 29 = SHA
+    x64_jcc(a, CC_E, l_no_sha);
+    x64_alu_ri(a, false, 1, RDI, 8); // or edi, 8
+    x64_bind(a, l_no_sha);
     // OSXSAVE (bit 27) + AVX (bit 28) = 0x18000000
-    x64_alu_ri(a, false, 4, RCX, 0x18000000);
-    x64_cmp_ri(a, false, RCX, 0x18000000);
+    x64_alu_ri(a, false, 4, RSI, 0x18000000);
+    x64_cmp_ri(a, false, RSI, 0x18000000);
     x64_jcc(a, CC_NE, l_done);
     x64_xor_rr(a, false, RCX, RCX);
     a.code.append([0x0f, 0x01, 0xd0]); // xgetbv(0)
     x64_alu_ri(a, false, 4, RAX, 6);
     x64_cmp_ri(a, false, RAX, 6);
     x64_jcc(a, CC_NE, l_done);
-    x64_mov_ri32(a, RAX, 7);
-    x64_xor_rr(a, false, RCX, RCX);
-    a.code.append([0x0f, 0xa2]); // cpuid(7, 0)
     x64_test_ri(a, false, RBX, 0x20); // EBX bit 5 = AVX2
     x64_jcc(a, CC_E, l_done);
     x64_alu_ri(a, false, 1, RDI, 2); // or edi, 2

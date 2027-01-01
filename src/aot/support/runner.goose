@@ -978,13 +978,28 @@ fn store_u64le(dst: i64, value: u64) {
 }
 
 fn read_pinned_fd(fd: i64, size_hint: i64, limit: i64, control: i64, out_total: i64&) -> i64 {
-    // Small inputs fit on the support stack. For larger files, batch
-    // appends into a reusable buffer, including growth after fstat.
+    // Small inputs fit on the support stack. Larger ones go straight to
+    // their place in the program's memory where it has room for them.
+    // Otherwise, and after growth since fstat, append from a buffer.
     var data: u8[4096] = [0; 4096];
-    let capacity = if size_hint > 1048576 { 1048576 } else { size_hint + 1 };
-    let buf = if size_hint > data.len { alloc_buffer(capacity) } else { 0 };
     var total: i64 = 0;
     var rc: i64 = 0;
+    let dst = if size_hint > data.len && size_hint <= limit { reserve_guest(control, size_hint) } else { 0 };
+    if dst > 0 {
+        while total < size_hint {
+            let n = pread_buffer(fd, dst + total, size_hint - total, total);
+            if n == -4 { continue; }
+            if n <= 0 { rc = n; break; }
+            total += n;
+        }
+        if total < size_hint {
+            drop_reserved(control, size_hint - total);
+            out_total = total;
+            return rc;
+        }
+    }
+    let capacity = if dst > 0 { 0 } else { if size_hint > 1048576 { 1048576 } else { size_hint + 1 } };
+    let buf = if capacity > data.len { alloc_buffer(capacity) } else { 0 };
     loop {
         let left = limit - total + 1;
         let room = if buf > 0 { capacity } else { data.len };
@@ -1405,21 +1420,23 @@ fn append_sha_ext(name: const u8[256]&, len: i64, out: u8[256]&) {
     out[len + ext.len] = 0;
 }
 
-extern fn store_sha256_ni(state: i64, src: i64, blocks: i64) -> i64;
+extern fn store_sha256_ready() -> i64;
+extern fn store_sha256_ni(state: i64, src: i64, blocks: i64);
 
 export fn wt_sha256_blocks(state_ptr: i64, state_len: i64, src_ptr: i64, src_len: i64) -> i64 {
-    if state_len != 32 || src_len < 64 { return 0; }
+    if state_len != 32 || src_len < 64 || store_sha256_ready() != 1 { return 0; }
     let blocks = src_len >> 6;
     guest_check(state_ptr, 32);
     guest_check(src_ptr, blocks << 6);
-    return store_sha256_ni(store_address(state_ptr), store_address(src_ptr), blocks);
+    store_sha256_ni(store_address(state_ptr), store_address(src_ptr), blocks);
+    return 1;
 }
 
 fn shani_hash_host_buf(st_addr: i64, tail_addr: i64, data_addr: i64, len: i64, out_addr: i64) {
     let iv = "\x67\xe6\x09\x6a\x85\xae\x67\xbb\x72\xf3\x6e\x3c\x3a\xf5\x4f\xa5\x7f\x52\x0e\x51\x8c\x68\x05\x9b\xab\xd9\x83\x1f\x19\xcd\xe0\x5b";
     for i in 32 { buffer_put(st_addr + i, iv[i]); }
     let n64 = len & ~63;
-    if n64 > 0 { let _ = store_sha256_ni(st_addr, data_addr, n64 >> 6); }
+    if n64 > 0 { store_sha256_ni(st_addr, data_addr, n64 >> 6); }
     let rem = len - n64;
     if rem > 0 { store_copy(tail_addr, data_addr + n64, rem); }
     var tlen = rem;
@@ -1434,7 +1451,7 @@ fn shani_hash_host_buf(st_addr: i64, tail_addr: i64, data_addr: i64, len: i64, o
     for i in 8 {
         buffer_put(tail_addr + final_len - 8 + i, (bits >> ((56 - i * 8) as u32)) as! u8);
     }
-    let _ = store_sha256_ni(st_addr, tail_addr, final_len >> 6);
+    store_sha256_ni(st_addr, tail_addr, final_len >> 6);
     for w in 8 {
         let base = w * 4;
         buffer_put(out_addr + base + 0, buffer_byte(st_addr + base + 3));
@@ -1445,7 +1462,7 @@ fn shani_hash_host_buf(st_addr: i64, tail_addr: i64, data_addr: i64, len: i64, o
 }
 
 fn shani_verify_pinned_art(art_fd: i64, size_hint: i64, sha_buf: const u8[:]) -> i64 {
-    if size_hint <= 0 || size_hint > 32768000 || store_sha256_ni(0, 0, 0) != 1 { return -1; }
+    if size_hint <= 0 || size_hint > 32768000 || store_sha256_ready() != 1 { return -1; }
     let scratch_sz: i64 = 266400;
     let buf = alloc_buffer(scratch_sz);
     if buf <= 0 { return -1; }
@@ -1508,73 +1525,131 @@ fn shani_verify_pinned_art(art_fd: i64, size_hint: i64, sha_buf: const u8[:]) ->
 }
 
 // Verify entry directory (0700), artifact (0555), and sidecar (0444) ownership,
-// types, and permissions on pinned descriptors, verifying via host SHA-NI when available
-// (returning 2) or reading both payloads for guest digest verification (returning 1).
-export fn wt_aot_cache_hit(dir_ptr: i64, dir_len: i64, key_ptr: i64, key_len: i64,
-                           name_ptr: i64, name_len: i64, sha_control: i64, art_control: i64) -> i64 {
+// types, and permissions on pinned descriptors, and read the sidecar. Returns
+// the descriptor of the artifact, or -1.
+fn open_cache_entry(dir_ptr: i64, dir_len: i64, key_ptr: i64, key_len: i64, name_ptr: i64, name_len: i64,
+                    sha_buf: u8[80]&, sha_total: i64&, size: i64&) -> i64 {
     var key: u8[256] = [0; 256];
     var name: u8[256] = [0; 256];
-    if !copy_leaf_name(key_ptr, key_len, key) || !copy_leaf_name(name_ptr, name_len, name) { return 0; }
+    if !copy_leaf_name(key_ptr, key_len, key) || !copy_leaf_name(name_ptr, name_len, name) { return -1; }
     let cache_fd = cli_open(dir_ptr, dir_len, 0xb0000);
-    if cache_fd < 0 { return 0; }
+    if cache_fd < 0 { return -1; }
     let euid = sys_geteuid();
     var st: i64[18] = [0; 18];
     if sys_fstat(cache_fd, st) < 0 || ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0x3f) != 0 {
         let _ = sys_close(cache_fd);
-        return 0;
+        return -1;
     }
     let entry_fd = sys_openat(cache_fd, key, 0xb0000, 0);
     let _ = sys_close(cache_fd);
-    if entry_fd < 0 { return 0; }
+    if entry_fd < 0 { return -1; }
     if sys_fstat(entry_fd, st) < 0 || (st[3] & 0xf000) != 0x4000 ||
        ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0xfff) != 448 {
         let _ = sys_close(entry_fd);
-        return 0;
+        return -1;
     }
     var sha_name: u8[256] = [0; 256];
     append_sha_ext(name, name_len, sha_name);
     let sha_fd = sys_openat(entry_fd, sha_name, 0xa0900, 0);
-    if sha_fd < 0 { let _ = sys_close(entry_fd); return 0; }
+    if sha_fd < 0 { let _ = sys_close(entry_fd); return -1; }
     if sys_fstat(sha_fd, st) < 0 || (st[3] & 0xf000) != 0x8000 ||
        ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0xfff) != 292 ||
        (st[6] != 65 && st[6] != 76) {
         let _ = sys_close(sha_fd);
         let _ = sys_close(entry_fd);
-        return 0;
+        return -1;
     }
     let art_fd = sys_openat(entry_fd, name, 0xa0900, 0);
     let _ = sys_close(entry_fd);
-    if art_fd < 0 { let _ = sys_close(sha_fd); return 0; }
+    if art_fd < 0 { let _ = sys_close(sha_fd); return -1; }
     if sys_fstat(art_fd, st) < 0 || (st[3] & 0xf000) != 0x8000 ||
        ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0xfff) != 365 ||
        st[6] <= 0 || st[6] > 2147483647 {
         let _ = sys_close(art_fd);
         let _ = sys_close(sha_fd);
-        return 0;
+        return -1;
     }
-    var sha_buf: u8[80] = [0; 80];
-    var sha_total: i64 = 0;
+    sha_total = 0;
     loop {
         let rem = 77 - sha_total;
         let n = sys_pread(sha_fd, sha_buf[sha_total..sha_total + rem], sha_total);
         if n == -4 { continue; }
-        if n < 0 { let _ = sys_close(art_fd); let _ = sys_close(sha_fd); return 0; }
+        if n < 0 { let _ = sys_close(art_fd); let _ = sys_close(sha_fd); return -1; }
         if n == 0 { break; }
         sha_total += n;
-        if sha_total > 76 { let _ = sys_close(art_fd); let _ = sys_close(sha_fd); return 0; }
+        if sha_total > 76 { let _ = sys_close(art_fd); let _ = sys_close(sha_fd); return -1; }
     }
     let _ = sys_close(sha_fd);
-    if sha_total != 65 && sha_total != 76 { let _ = sys_close(art_fd); return 0; }
-    let fast_rc = shani_verify_pinned_art(art_fd, st[6], sha_buf[..sha_total]);
+    if sha_total != 65 && sha_total != 76 { let _ = sys_close(art_fd); return -1; }
+    size = st[6];
+    return art_fd;
+}
+
+// Verify a cache entry via host SHA-NI when available (returning 2) or read
+// both payloads for guest digest verification (returning 1).
+export fn wt_aot_cache_hit(dir_ptr: i64, dir_len: i64, key_ptr: i64, key_len: i64,
+                           name_ptr: i64, name_len: i64, sha_control: i64, art_control: i64) -> i64 {
+    var sha_buf: u8[80] = [0; 80];
+    var sha_total: i64 = 0;
+    var size: i64 = 0;
+    let art_fd = open_cache_entry(dir_ptr, dir_len, key_ptr, key_len, name_ptr, name_len, sha_buf, sha_total, size);
+    if art_fd < 0 { return 0; }
+    let fast_rc = shani_verify_pinned_art(art_fd, size, sha_buf[..sha_total]);
     if fast_rc >= 0 {
         let _ = sys_close(art_fd);
         return fast_rc;
     }
     guest_append(sha_control, sha_buf[..sha_total]);
     var art_total: i64 = 0;
-    let rc = read_pinned_fd(art_fd, st[6], 2147483647, art_control, art_total);
+    let rc = read_pinned_fd(art_fd, size, 2147483647, art_control, art_total);
     let _ = sys_close(art_fd);
     return if rc == 0 && art_total > 0 { 1 } else { 0 };
+}
+
+// One lane of a check on several threads: append the digests of its share of
+// the 256 KiB leaves to `out`. With no lanes, append the sidecar instead.
+// Returns the size of the artifact, or -1 if the entry or this processor is no use.
+// Every lane opens and checks the entry itself. If the entry is replaced
+// meanwhile, the digests don't fit the sidecar.
+export fn wt_aot_cache_leaves(dir_ptr: i64, dir_len: i64, key_ptr: i64, key_len: i64,
+                              name_ptr: i64, name_len: i64, slot: i64, lanes: i64, out: i64) -> i64 {
+    if store_sha256_ready() != 1 { return -1; }
+    var sha_buf: u8[80] = [0; 80];
+    var sha_total: i64 = 0;
+    var size: i64 = 0;
+    let fd = open_cache_entry(dir_ptr, dir_len, key_ptr, key_len, name_ptr, name_len, sha_buf, sha_total, size);
+    if fd < 0 { return -1; }
+    if lanes <= 0 {
+        let _ = sys_close(fd);
+        guest_append(out, sha_buf[..sha_total]);
+        return size;
+    }
+    let leaf: i64 = 262144;
+    let scratch_sz = leaf + 4096;
+    let buf = alloc_buffer(scratch_sz);
+    if buf <= 0 { let _ = sys_close(fd); return -1; }
+    let count = (size + leaf - 1) / leaf;
+    var at = slot * count / lanes;
+    let end = (slot + 1) * count / lanes;
+    var digest: u8[32] = [0; 32];
+    while at < end {
+        let want = if size - at * leaf < leaf { size - at * leaf } else { leaf };
+        var got: i64 = 0;
+        while got < want {
+            let n = pread_buffer(fd, buf + got, want - got, at * leaf + got);
+            if n == -4 { continue; }
+            if n <= 0 { break; }
+            got += n;
+        }
+        if got != want { break; }
+        shani_hash_host_buf(buf + leaf, buf + leaf + 32, buf, want, buf + leaf + 160);
+        for i in 32 { digest[i] = buffer_byte(buf + leaf + 160 + i); }
+        guest_append(out, digest);
+        at += 1;
+    }
+    let _ = free_buffer(buf, scratch_sz);
+    let _ = sys_close(fd);
+    return if at == end { size } else { -1 };
 }
 
 fn stage_immutable_file(dir: i64, prefix: const u8[:], src: i64, size: i64, mode: i64,

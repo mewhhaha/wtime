@@ -17,6 +17,7 @@ root struct StorePlan {
     threads: bool = false,
     continuations: bool = false,
     mapped: bool = false,
+    no_table_grow: bool = false, // the code has no table.grow, for a caller that has not decoded it into m.insns
     elem_bytes: i64 = 0,
     elem_offsets: i64[>..] = [],
     func_types: u32[>..] = [],
@@ -187,7 +188,14 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
     for mt in m.memories {
         if mt.shared { plan.threads = true; }
     }
+    // A table that no instruction grows and nobody else can reach stays as it is.
+    var growing: bool[>..] = [];
+    growing.resize(m.tables.len,m.insns.len == 0 && m.bodies.len != 0 && !plan.no_table_grow);
+    for ex in m.exports {
+        if ex.kind == wtype::ExternalKind.Table && ex.index >= m.imported_tables { growing[ex.index-m.imported_tables] = true; }
+    }
     for ins in m.insns {
+        if ins.opcode == 0xfc0f && ins.a >= m.imported_tables { growing[ins.a-m.imported_tables] = true; }
         if ins.opcode >= 0xe0 && ins.opcode <= 0xe6 { plan.continuations = true; }
         if (ins.opcode>>8) == 0xfe { plan.threads = true; }
         if ins.opcode == 8 || ins.opcode == 10 || ins.opcode == 0x1f ||
@@ -333,7 +341,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         let t = table.ty;
         total += t.limits.min;
         if total > 2097152 || t.limits.min > 1048576 { return false; }
-        let max: u64 = if t.limits.has_max && t.limits.max < 131072 { t.limits.max } else { 131072 };
+        let max: u64 = if !growing[i] { t.limits.min } else if t.limits.has_max && t.limits.max < 131072 { t.limits.max } else { 131072 };
         binary::write_u32le(out,tables+(i as u32));
         binary::write_u32le(out,t.limits.min as u32);
         binary::write_u32le(out,if max < t.limits.min { t.limits.min as u32 } else { max as u32 });
