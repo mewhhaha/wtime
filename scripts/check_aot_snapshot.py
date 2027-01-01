@@ -434,6 +434,7 @@ def main():
             check(run(image, *flags), ["9", *shared, "0"])
 
         # The parent can take a lane as well. Both processes add to an element in it, and lose nothing.
+        # Memory that it shares there again is cleared, and a child's store in it reaches the parent.
         wat.write_text("""(module
           (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
           (import "env" "wt_fork" (func $fork (result i64)))
@@ -441,6 +442,7 @@ def main():
           (import "env" "wt_lanes_open" (func $open (param i64) (result i32)))
           (import "env" "wt_lanes_enter" (func $enter (param i64) (result i32)))
           (import "env" "wt_lanes_save" (func $save (param i64) (result i32)))
+          (import "env" "wt_memory_share" (func $share (param i64 i64 i64) (result i32)))
           (import "env" "wt_word_cas" (func $cas (param i64 i64 i64 i64) (result i64)))
           (import "goose" "print_i64" (func $digits (param i64)))
           (import "goose" "write" (func $write (param i64 i64)))
@@ -470,6 +472,8 @@ def main():
             i64.const 700 i64.load i64.load call $print
             i64.const 708 i64.load i64.load i64.load call $print)
           (func (export "wt_resume") call $all)
+          (func $page (result i64) ;; a place in whole pages of the lane
+            i64.const 700 i64.load i64.const 20480 i64.add)
           (func (export "_start") (local $child i64)
             i64.const 4 call $push drop ;; an empty array has no lanes
             i64.const 2 call $open i64.extend_i32_u call $print
@@ -478,13 +482,18 @@ def main():
             i64.const 708 i64.const 0 call $push i64.store
             i64.const 700 i64.load i64.const 1 i64.const -4294967290 i64.const 9 call $cas call $print
             i64.const 700 i64.load i64.const 1 i64.const -1 i64.const 9 call $cas call $print
+            call $page i64.const 3 i64.store
+            i64.const 700 i64.load i64.const 8192 i64.add i64.const 4096 i64.const 8 call $share i64.extend_i32_u call $print
+            call $page i64.load call $print
             call $fork local.tee $child i64.eqz if
+              call $page i64.const 12 i64.store
               i64.const 1 call $enter drop
               i64.const 708 i64.load i64.const 7 call $push i64.store
               i64.const 1 call $save drop
               i64.const 700 i64.load call $add return end
             i64.const 700 i64.load call $add
             local.get $child call $wait call $print
+            call $page i64.load call $print
             i64.const 0 call $save i64.extend_i32_u call $print
             call $all
             i64.const 16 i64.const 5 call $snapshot drop))""".replace("HEADERS", text(headers)).replace("REGIONS", text(regions)))
@@ -492,7 +501,7 @@ def main():
         for flags in [], ["--whole-program", "--unsafe-no-memory-checks", "--optimize"]:
             subprocess.run([aot, wasm, "--backend", "x64", *flags, "-o", program], check=True)
             total = str(200_005 - (1 << 32))
-            check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "1", "5", "5", "0", "1", total, "7"])
+            check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "1", "5", "5", "1", "0", "0", "12", "1", total, "7"])
             check(run(image), [total, "7"])
 
         # Lanes that are settled become private to every process, and the others stay shared. A child can write an image
@@ -633,6 +642,20 @@ def main():
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
         check(run(program, "--allow-files", "/"), ["1", "1", "120", "0"])
         check(run(program, "--allow-files", tmp / "inside"), ["0", "0", "0", "0"])
+
+        # A program that forked leaves its memory to a process that ends soon after it, and nothing else stays.
+        def running():
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    if entry.name.isdigit() and Path(os.readlink(entry / "exe")).parent == tmp: found.append(entry.name)
+                except OSError:
+                    pass
+            return found
+        for _ in range(100):
+            if not running(): break
+            time.sleep(0.05)
+        assert not running(), "processes stay after the program"
 
         # An image that is too large, or that cannot replace the old one, leaves that one alone.
         wat.write_text(WAT)

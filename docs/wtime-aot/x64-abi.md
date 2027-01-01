@@ -491,6 +491,14 @@ on in the lower half or takes one too. An element has the same index in every pr
   `--unsafe-no-index-checks` in goosew.
 - An image includes what the lanes had when they were closed or settled.
 
+Where the system makes huge pages for shared memory only on request
+(`shmem_enabled` is `never`), `wt_lanes_open` starts a process that makes them
+ahead of what the lanes need, and ends with the lanes or the program.
+
+A program that has forked and ends leaves its memory to a process without files
+that only waits for that, so that its parent does not wait until the system has
+freed the memory.
+
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode
 and device. It returns 0 for a path that cannot be opened.

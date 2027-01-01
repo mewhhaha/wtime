@@ -436,8 +436,59 @@ fn host_duration(a: X64Asm&, begin: i32, end: i32, decimal: i64) {
     x64_call(a, decimal);
 }
 
+// A process waits at its end until the system has freed its memory, and its
+// parent waits with it: milliseconds for the gigabytes that processes made by
+// wt_fork share. So one that has forked leaves its memory to a process that
+// only waits for the end of this one. It has no stack of its own, so it may
+// only make system calls. Without it, this one frees the memory as before.
+fn leave_memory(a: X64Asm&) {
+    let end = x64_new_label(a);
+    let wait = x64_new_label(a);
+    let gone = x64_new_label(a);
+    x64_cmp_mi8(a, true, R15, FORK_STATE, 2); // the address of a table after the first fork
+    x64_jcc(a, CC_B, end);
+    x64_mov_rm(a, true, RAX, R15, FORK_STATE);
+    x64_cmp_mi8(a, true, RAX, 0, 0); // not in a child
+    x64_jcc(a, CC_NE, end);
+    // All that reads what this process wrote should see its end now.
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_mov_ri32(a, RSI, 0xffffffff);
+    x64_xor_rr(a, false, RDX, RDX);
+    x64_mov_ri32(a, RAX, 436); // close_range
+    x64_syscall(a);
+    x64_mov_ri32(a, RAX, 39); // getpid
+    x64_syscall(a);
+    x64_mov_rr(a, true, RBX, RAX);
+    x64_mov_ri32(a, RDI, 0x100); // CLONE_VM, and no signal at its end
+    x64_xor_rr(a, false, RSI, RSI);
+    x64_xor_rr(a, false, RDX, RDX);
+    x64_xor_rr(a, false, R10, R10);
+    x64_xor_rr(a, false, R8, R8);
+    x64_mov_ri32(a, RAX, 56); // clone
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, end);
+    x64_mov_ri32(a, RDI, 1); // PR_SET_PDEATHSIG
+    x64_mov_ri32(a, RSI, 9);
+    x64_mov_ri32(a, RAX, 157); // prctl
+    x64_syscall(a);
+    x64_mov_ri32(a, RAX, 110); // getppid
+    x64_syscall(a);
+    x64_cmp_rr(a, true, RAX, RBX);
+    x64_jcc(a, CC_NE, gone);
+    x64_bind(a, wait);
+    x64_mov_ri32(a, RAX, 34); // pause
+    x64_syscall(a);
+    x64_jmp(a, wait);
+    x64_bind(a, gone);
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_mov_ri32(a, RAX, 231); // exit_group
+    x64_syscall(a);
+    x64_bind(a, end);
+}
+
 // Shared normal return, proc_exit and guest trap epilogue. RDI = exit code.
-fn host_exit(a: X64Asm&, standalone: bool) -> i64 {
+fn host_exit(a: X64Asm&, standalone: bool, forks: bool) -> i64 {
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
     if standalone {
@@ -467,6 +518,7 @@ fn host_exit(a: X64Asm&, standalone: bool) -> i64 {
         x64_mov_ri32(a, RAX, 3); // close
         x64_syscall(a);
         x64_bind(a, done);
+        if forks && a.platform_call < 0 { leave_memory(a); }
         x64_pop(a, RDI);
         x64_mov_ri32(a, RAX, 231);
         x64_syscall(a);
