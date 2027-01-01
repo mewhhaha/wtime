@@ -93,7 +93,22 @@ recursive fn ssa_known(s: Ssa&, b: i64, v: i64, depth: i64) -> SsaBounds {
     if ssa_compares(x.op) { return SsaBounds { lo: 0, hi: 1 }; }
     if x.op == 0x2D || x.op == 0x31 { r.hi = 255; }
     else if x.op == 0x2F || x.op == 0x33 { r = SsaBounds { lo: 0, hi: 65535 }; }
-    else if x.op == 0xAC { r = SsaBounds { lo: -2147483648, hi: 2147483647 }; }
+    else if x.op == 0x30 { r = SsaBounds { lo: -128, hi: 127 }; }
+    else if x.op == 0x32 { r = SsaBounds { lo: -32768, hi: 32767 }; }
+    else if x.op == 0xAC {
+        r = SsaBounds { lo: -2147483648, hi: 2147483647 };
+        if depth > 0 && s.tries > 0 {
+            s.tries -= 1;
+            let p = ssa_known(s, b, x.a, depth - 1);
+            if p.lo >= 0 && p.hi <= 0x7FFFFFFF { r = p; }
+        }
+    } else if x.op == 0xA7 {
+        if depth > 0 && s.tries > 0 {
+            s.tries -= 1;
+            let p = ssa_known(s, b, x.a, depth - 1);
+            if p.lo >= 0 && p.hi <= 0xFFFFFFFF { r = p; }
+        }
+    }
     if x.op == 0x31 { r.lo = 0; }
     if x.op == SO_PHI {
         if x.c >= 0 { let y = s.bounds[x.c]; r = SsaBounds { lo: max(r.lo, y.lo), hi: min(r.hi, y.hi) }; }
