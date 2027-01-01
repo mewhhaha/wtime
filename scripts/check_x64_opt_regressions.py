@@ -4307,6 +4307,59 @@ def check_inline_wide_multivalue(aot: str, conf: str, tmp: Path) -> None:
             assert "\tcall " not in asm, f"$load8 should inline into $run:\n{asm}"
 
 
+def check_hoist_loop_stack_param(aot: str, conf: str, tmp: Path) -> None:
+    """Stack parameters read inside a guarded loop are hoisted out of the loop into registers."""
+    wat = """(module
+      (memory 1)
+      (func $work (param $p0 i32) (param $p1 i32) (param $p2 i32) (param $p3 i32)
+                  (param $p4 i32) (param $p5 i32) (param $p6 i32) (param $p7 i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (if (i32.le_s (local.get $p0) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.lt_s (local.get $p1) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $acc (i32.add (local.get $p2) (i32.add (local.get $p3) (local.get $p4))))
+        (block $done
+          (loop $lp
+            (br_if $done (i32.ge_u (local.get $i) (local.get $p0)))
+            (if (i32.and (local.get $i) (i32.const 1))
+              (then
+                (local.set $acc (i32.add (local.get $acc) (local.get $p6))))
+              (else
+                (local.set $acc (i32.add (local.get $acc) (local.get $p7)))))
+            (local.set $acc (i32.add (local.get $acc) (local.get $p5)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $lp)))
+        (local.get $acc))
+      (func (export "run") (param $n i32) (result i32)
+        (call $work (local.get $n) (i32.const 1) (i32.const 2) (i32.const 3)
+                    (i32.const 4) (i32.const 10) (i32.const 20) (i32.const 30)))
+      (func (export "pad") (result i32) (i32.const 0)))"""
+    wasm = encode(conf, tmp, "hoist-loop-stack-param", wat)
+    so = tmp / "hoist-loop-stack-param.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--function-map", "-o", str(so)])
+    # n=0 -> 0; n=4 -> 2*20 + 2*30 + 4*10 + (2+3+4) = 149; n=5 -> 2*20 + 3*30 + 5*10 + 9 = 189
+    assert run_library(so, (0, 4, 5)) == [0, 149, 189]
+    mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+    by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+    s, e = by_fi[0]
+    asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(e)}", str(so)]).stdout
+    insns = [l for l in asm.splitlines() if "\t" in l and l.lstrip()[:1] in "0123456789abcdef"]
+    # Find backward loop branch (jmp/jb/jae/jne/je/jl/jge targeting an earlier address inside $work)
+    import re
+    addrs = [int(l.split(":")[0].strip(), 16) for l in insns]
+    loop_lo, loop_hi = None, None
+    for idx, l in enumerate(insns):
+        m = re.search(r"\t(jmp|jb|jae|jne|je|jl|jge)\s+([0-9a-f]+)", l)
+        if m:
+            tgt = int(m.group(2), 16)
+            if s <= tgt < addrs[idx]:
+                loop_lo, loop_hi = tgt, addrs[idx]
+                break
+    assert loop_lo is not None, f"expected loop in $work:\n{asm}"
+    loop_insns = [l for a, l in zip(addrs, insns) if loop_lo <= a <= loop_hi]
+    rsp_in_loop = [l for l in loop_insns if "(%rsp)" in l]
+    assert not rsp_in_loop, f"stack params should be hoisted out of loop:\n" + "\n".join(loop_insns)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4336,6 +4389,7 @@ def main() -> int:
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
         check_inline_wide_multivalue(aot, conf, tmp)
+        check_hoist_loop_stack_param(aot, conf, tmp)
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
