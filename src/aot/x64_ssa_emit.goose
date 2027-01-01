@@ -121,10 +121,25 @@ struct SsaFwd {
     zero: bool[16] = [false; 16],
     val: i32[16] = [-1; 16],
     vzero: bool[16] = [false; 16],
+    val2: i32[16] = [-1; 16],
+    vzero2: bool[16] = [false; 16],
 }
 
 fn ssa_fwd_clear(fwd: SsaFwd&) {
-    for r in 0..16 { fwd.slot[r] = -1; fwd.val[r] = -1; }
+    for r in 0..16 { fwd.slot[r] = -1; fwd.val[r] = -1; fwd.val2[r] = -1; }
+}
+
+inline fn ssa_fwd_has(fwd: const SsaFwd&, r: i64, v: i64, wide: bool) -> bool {
+    return (fwd.val[r] == v && (wide || fwd.vzero[r])) || (fwd.val2[r] == v && (wide || fwd.vzero2[r]));
+}
+
+fn ssa_fwd_set_reg(fwd: SsaFwd&, d: i64, v: i64, vzero: bool) {
+    fwd.slot[d] = -1;
+    fwd.zero[d] = false;
+    fwd.val[d] = v as! i32;
+    fwd.vzero[d] = vzero;
+    fwd.val2[d] = -1;
+    fwd.vzero2[d] = false;
 }
 
 fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) {
@@ -136,7 +151,7 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
         let to_off = ssa_offset(s, m.to);
         var src: i64 = -1;
         for r in 0..16 {
-            if (fwd.slot[r] == from_off && (wide || fwd.zero[r])) || (fwd.val[r] == m.value && (wide || fwd.vzero[r])) { src = r; break; }
+            if (fwd.slot[r] == from_off && (wide || fwd.zero[r])) || ssa_fwd_has(fwd, r, m.value, wide) { src = r; break; }
         }
         if src >= 0 {
             for r in 0..16 { if fwd.slot[r] == to_off { fwd.slot[r] = -1; } }
@@ -150,33 +165,33 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
             x64_mov_mr(a, true, RSP, to_off, spare as! u8);
             fwd.slot[spare] = to_off;
             fwd.zero[spare] = !wide;
-            fwd.val[spare] = if m.result >= 0 { m.result as! i32 } else { -1 };
+            fwd.val[spare] = if m.value >= 0 { m.value as! i32 } else { -1 };
             fwd.vzero[spare] = !wide;
+            fwd.val2[spare] = -1;
+            fwd.vzero2[spare] = false;
             return;
         }
     }
     if m.from > -10 && ssa_is_gpr(m.from) && ssa_is_gpr(m.to) && m.value >= 0 && v.ty == ST_INT {
         let dst = m.to as i64;
-        if fwd.val[dst] == m.value && (wide || fwd.vzero[dst]) {
-            if m.result >= 0 { fwd.val[dst] = m.result as! i32; }
+        if ssa_fwd_has(fwd, dst, m.value, wide) {
             return;
         }
     }
     if m.from > -10 && ssa_is_memory(m.from) && ssa_is_gpr(m.to) && v.ty == ST_INT {
         let off = ssa_offset(s, m.from);
         let dst = m.to as i64;
-        if (fwd.slot[dst] == off && (wide || fwd.zero[dst])) || (m.value >= 0 && fwd.val[dst] == m.value && (wide || fwd.vzero[dst])) {
-            if m.result >= 0 { fwd.val[dst] = m.result as! i32; }
+        if (fwd.slot[dst] == off && (wide || fwd.zero[dst])) || (m.value >= 0 && ssa_fwd_has(fwd, dst, m.value, wide)) {
             return;
         }
         var src: i64 = -1;
         var from_slot = false;
         for r in 0..16 {
-            if fwd.slot[r] == off {
+            if fwd.slot[r] == off && (wide || fwd.zero[r]) {
                 src = r;
                 from_slot = true;
                 if r == dst { break; }
-            } else if src < 0 && m.value >= 0 && fwd.val[r] == m.value && (wide || fwd.vzero[r]) {
+            } else if src < 0 && m.value >= 0 && ssa_fwd_has(fwd, r, m.value, wide) {
                 src = r;
             }
         }
@@ -184,10 +199,13 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
             s.ra_emit_vol |= (1 as u32) << (dst as! u32);
             m.from = src;
             ssa_move(s, a, m);
+            let src_z = if from_slot { fwd.zero[src] } else if fwd.val[src] == m.value { fwd.vzero[src] } else { fwd.vzero2[src] };
             fwd.slot[dst] = if from_slot && (wide || fwd.zero[src]) { off } else if wide || fwd.zero[src] { fwd.slot[src] } else { -1 };
             fwd.zero[dst] = !wide || fwd.zero[src];
-            fwd.val[dst] = if m.result >= 0 { m.result as! i32 } else { -1 };
-            fwd.vzero[dst] = !wide || fwd.vzero[src];
+            fwd.val[dst] = if m.value >= 0 { m.value as! i32 } else { -1 };
+            fwd.vzero[dst] = !wide || src_z;
+            fwd.val2[dst] = -1;
+            fwd.vzero2[dst] = false;
             return;
         }
     }
@@ -199,32 +217,41 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
         if m.from > -10 && ssa_is_memory(m.from) && v.ty == ST_INT {
             fwd.slot[dst] = if wide { ssa_offset(s, m.from) } else { -1 };
             fwd.zero[dst] = !wide;
-            fwd.val[dst] = if m.result >= 0 { m.result as! i32 } else { -1 };
+            fwd.val[dst] = if m.value >= 0 { m.value as! i32 } else { -1 };
             fwd.vzero[dst] = !wide;
+            fwd.val2[dst] = -1;
+            fwd.vzero2[dst] = false;
         } else if m.from > -10 && ssa_is_gpr(m.from) && v.ty == ST_INT {
             let src = m.from as i64;
             if dst != src {
                 fwd.slot[dst] = if wide || fwd.zero[src] { fwd.slot[src] } else { -1 };
                 fwd.zero[dst] = !wide || fwd.zero[src];
+                let src_has_z = if fwd.val[src] == m.value { fwd.vzero[src] } else if fwd.val2[src] == m.value { fwd.vzero2[src] } else { false };
                 if m.value >= 0 {
-                    let prev_z = if fwd.val[src] == m.value { fwd.vzero[src] } else { false };
                     fwd.val[src] = m.value as! i32;
-                    fwd.vzero[src] = v.zero || prev_z;
+                    fwd.vzero[src] = v.zero || src_has_z;
                 }
-                fwd.val[dst] = if m.result >= 0 { m.result as! i32 } else { -1 };
-                fwd.vzero[dst] = !wide || fwd.vzero[src];
+                fwd.val[dst] = if m.value >= 0 { m.value as! i32 } else { -1 };
+                fwd.vzero[dst] = !wide || src_has_z;
+                fwd.val2[dst] = -1;
+                fwd.vzero2[dst] = false;
             } else {
                 if !wide {
                     if !fwd.zero[dst] { fwd.slot[dst] = -1; }
                     fwd.zero[dst] = true;
                 }
-                fwd.val[dst] = if m.result >= 0 { m.result as! i32 } else { -1 };
-                fwd.vzero[dst] = !wide || fwd.vzero[dst];
+                let prev_z = if fwd.val[dst] == m.value { fwd.vzero[dst] } else if fwd.val2[dst] == m.value { fwd.vzero2[dst] } else { false };
+                fwd.val[dst] = if m.value >= 0 { m.value as! i32 } else { -1 };
+                fwd.vzero[dst] = !wide || prev_z;
+                fwd.val2[dst] = -1;
+                fwd.vzero2[dst] = false;
             }
         } else {
             fwd.slot[dst] = -1;
             fwd.val[dst] = -1;
             fwd.vzero[dst] = false;
+            fwd.val2[dst] = -1;
+            fwd.vzero2[dst] = false;
         }
     } else if ssa_is_memory(m.to) {
         let off = ssa_offset(s, m.to);
@@ -233,8 +260,8 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
             let src = m.from as i64;
             fwd.slot[src] = off;
             fwd.zero[src] = v.zero;
-            if m.value >= 0 && m.value == m.result {
-                let prev_z = if fwd.val[src] == m.value { fwd.vzero[src] } else { false };
+            if m.value >= 0 {
+                let prev_z = if fwd.val[src] == m.value { fwd.vzero[src] } else if fwd.val2[src] == m.value { fwd.vzero2[src] } else { false };
                 fwd.val[src] = m.value as! i32;
                 fwd.vzero[src] = v.zero || prev_z;
             }
@@ -243,13 +270,32 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
 }
 
 fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 = 0, pinned: u32 = 0) {
+    // Remember PHI destination mappings (value != result) to publish only AFTER all parallel moves finish.
+    var phi_res: i32[32] = [-1; 32];
+    var phi_val: i32[32] = [-1; 32];
+    var phi_dst: i32[32] = [-1; 32];
+    var phi_n: i64 = 0;
+    var phi_clear: i32[64] = [-1; 64];
+    var phi_cn: i64 = 0;
+    var phi_overflow = false;
+    for x in s.ra_batch {
+        if x.result >= 0 && x.result != x.value {
+            if phi_cn < 64 { phi_clear[phi_cn] = x.result as! i32; phi_cn += 1; }
+            else { phi_overflow = true; }
+            if phi_n < 32 && ssa_is_gpr(x.to) && x.from > -10 && x.value >= 0 && s.values[x.value].ty == ST_INT {
+                phi_res[phi_n] = x.result as! i32;
+                phi_val[phi_n] = x.value as! i32;
+                phi_dst[phi_n] = x.to as! i32;
+                phi_n += 1;
+            }
+        }
+    }
     var written: u32 = 0;
     var k: i64 = 0;
     while k < s.ra_batch.len {
         let x = s.ra_batch[k];
-        let redundant_reg = x.from > -10 && x.value >= 0 && x.value == x.result && ssa_is_gpr(x.to)
-            && s.values[x.value].ty == ST_INT && fwd.val[x.to as i64] == x.value
-            && (!s.values[x.value].zero || fwd.vzero[x.to as i64]);
+        let redundant_reg = x.from > -10 && x.value >= 0 && ssa_is_gpr(x.to)
+            && s.values[x.value].ty == ST_INT && ssa_fwd_has(fwd, x.to as i64, x.value, !s.values[x.value].zero);
         if ssa_same_place(s, x.from, x.to) || redundant_reg {
             if ssa_is_gpr(x.to) { written |= (1 as u32) << (x.to as! u32); }
             s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
@@ -333,6 +379,8 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
                 fwd.zero[spare] = fwd.zero[x.to as i64];
                 fwd.val[spare] = fwd.val[x.to as i64];
                 fwd.vzero[spare] = fwd.vzero[x.to as i64];
+                fwd.val2[spare] = fwd.val2[x.to as i64];
+                fwd.vzero2[spare] = fwd.vzero2[x.to as i64];
                 for j in 0..s.ra_batch.len { if s.ra_batch[j].from == x.to { s.ra_batch[j].from = spare; } }
                 continue;
             }
@@ -345,6 +393,9 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
             let tv = fwd.val[x.to as i64]; let tvz = fwd.vzero[x.to as i64];
             fwd.val[x.to as i64] = fwd.val[x.from as i64]; fwd.vzero[x.to as i64] = fwd.vzero[x.from as i64];
             fwd.val[x.from as i64] = tv; fwd.vzero[x.from as i64] = tvz;
+            let tv2 = fwd.val2[x.to as i64]; let tvz2 = fwd.vzero2[x.to as i64];
+            fwd.val2[x.to as i64] = fwd.val2[x.from as i64]; fwd.vzero2[x.to as i64] = fwd.vzero2[x.from as i64];
+            fwd.val2[x.from as i64] = tv2; fwd.vzero2[x.from as i64] = tvz2;
             for j in 0..s.ra_batch.len {
                 if j == k { continue; }
                 if s.ra_batch[j].from == x.to { s.ra_batch[j].from = x.from; }
@@ -373,6 +424,36 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
         }
         for j in 0..s.ra_batch.len {
             if s.ra_batch[j].from > -10 && ssa_same_place(s, s.ra_batch[j].from, x.to) { s.ra_batch[j].from = 16 + SSA_SCRATCH as i64; }
+        }
+    }
+    if phi_overflow {
+        ssa_fwd_clear(fwd);
+    } else if phi_cn > 0 {
+        // Clear any stale pre-edge PHI values (including const/mem PHIs) and publish post-edge GPR PHI values.
+        for p in 0..phi_cn {
+            let res = phi_clear[p];
+            for r in 0..16 {
+                if fwd.val[r] == res { fwd.val[r] = -1; fwd.vzero[r] = false; }
+                if fwd.val2[r] == res { fwd.val2[r] = -1; fwd.vzero2[r] = false; }
+            }
+        }
+        for p in 0..phi_n {
+            let res = phi_res[p];
+            let pv = phi_val[p];
+            let vz = s.values[res as i64].zero;
+            for r in 0..16 {
+                if ssa_fwd_has(fwd, r, pv as i64, !vz) {
+                    if fwd.val[r] < 0 { fwd.val[r] = res; fwd.vzero[r] = vz; }
+                    else if fwd.val[r] != res && fwd.val2[r] < 0 { fwd.val2[r] = res; fwd.vzero2[r] = vz; }
+                }
+            }
+            let d = phi_dst[p] as i64;
+            if d >= 0 && d < 16 && fwd.val[d] != res && fwd.val2[d] != res {
+                fwd.val2[d] = fwd.val[d];
+                fwd.vzero2[d] = fwd.vzero[d];
+                fwd.val[d] = res;
+                fwd.vzero[d] = vz;
+            }
         }
     }
     a.last_push_end = -1;
@@ -1405,7 +1486,32 @@ fn ssa_emit_ops(
         } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
         else if c.op >= 0xFD00 { ssa_emit_simd(s, a, v, pos); }
         else if !ssa_emit_float(s, a, v, pos, traps) { ssa_emit_other(s, a, v, pos); }
-        if c.op != SO_ENTRY && c.op != SO_JUMP && c.op != SO_BRANCH { ssa_fwd_clear(fwd); }
+        if c.op == SO_ENTRY || c.op == SO_JUMP || c.op == SO_BRANCH || c.op == SO_CHECK || c.op == 0x24 || (ssa_stores(c.op) && c.op < 0xFD58) {
+            // Preserves all GPRs and stack slots.
+        } else if c.op == SO_MOVI {
+            let to = ssa_loc(s, v, pos + 2);
+            if ssa_is_gpr(to) {
+                ssa_fwd_set_reg(fwd, to, v, s.values[s.values[v].a].imm <= 0xFFFFFFFF);
+            } else if ssa_is_memory(to) {
+                let off = ssa_offset(s, to);
+                for r in 0..16 { if fwd.slot[r] == off { fwd.slot[r] = -1; } }
+            }
+        } else if c.clobber == 0 && c.defs_len <= 1 && (c.defs_len == 0 || s.ra_defs[c.defs].fixed == -1) && (
+            c.op == SO_LEA || (ssa_loads(c.op) && c.op <= 0xFD00) || c.op == 0x23 || ssa_compares(c.op)
+            || ((c.op >= 0x6A && c.op <= 0x78 && !(c.op >= 0x6D && c.op <= 0x70))
+                || (c.op >= 0x7C && c.op <= 0x8A && !(c.op >= 0x7F && c.op <= 0x82)))
+            || c.op == 0xA7 || c.op == 0xAC || (c.op >= 0xC0 && c.op <= 0xC3)
+            || (c.op >= 0x67 && c.op <= 0x69) || (c.op >= 0x79 && c.op <= 0x7B)
+            || c.op == 0xB6 || c.op == 0xBB || c.op == 0xBC || c.op == 0xBD || c.op == 0xBE || c.op == 0xBF
+        ) {
+            if c.defs_len == 1 && s.values[v].ty == ST_INT {
+                let d = ssa_loc(s, v, pos + 2);
+                if ssa_is_gpr(d) {
+                    if ssa_compares(c.op) && s.values[v].rough { ssa_fwd_set_reg(fwd, d, -1, false); }
+                    else { ssa_fwd_set_reg(fwd, d, v, s.values[v].zero); }
+                } else { ssa_fwd_clear(fwd); }
+            }
+        } else { ssa_fwd_clear(fwd); }
         // Results that arrive in certain places.
         if c.defs_len > 0 {
             for d in c.defs..c.defs + c.defs_len {

@@ -1641,6 +1641,18 @@ fn ssa_next_point(s: const Ssa&, i: i64, pos: i64, kind: u8) -> i64 {
     return SSA_FAR;
 }
 
+// Whether the instruction at pos reads an operand out of register r after the moves at its position 4i + 1. Operands with
+// a fixed place are part of those moves. The allocator has already forgotten the intervals that end with the instruction.
+fn ssa_read_from(s: const Ssa&, pos: i64, r: i64) -> bool {
+    if pos & 3 != 1 { return false; }
+    let c = s.ra_code[pos >> 2];
+    for u in c.uses..c.uses + c.uses_len {
+        let x = s.ra_uses[u];
+        if x.fixed < 0 && ssa_loc(s, x.value, pos & ~3) == r { return true; }
+    }
+    return false;
+}
+
 // Leaves an interval in its slot until an instruction needs it in a register.
 fn ssa_spill(s: Ssa&, i: i64, after: i64 = 0, avoid: i64 = -1) {
     let start = max(s.ra_intervals[i].start as i64, after);
@@ -1663,6 +1675,7 @@ fn ssa_spill(s: Ssa&, i: i64, after: i64 = 0, avoid: i64 = -1) {
             for r in 0..SSA_XMM_COUNT {
                 let xr = LOC_XMM + r;
                 if xr == avoid || xfree[xr] < s.ra_intervals[i].end || s.ra_active[xr] >= 0 { continue; }
+                if ssa_read_from(s, s.ra_intervals[i].start, xr) { continue; }
                 var ok = true;
                 for x in s.ra_inactive {
                     if s.ra_intervals[x].reg == xr && ssa_meet(s, i, x) != SSA_FAR { ok = false; break; }
@@ -2349,6 +2362,8 @@ fn ssa_resolve(s: Ssa&) {
             if g >= 0 { s.ra_cut[b * s.ra_words + (g >> 6)] |= (1 as u64) << ((g & 63) as u32); }
             continue;
         }
+        // Such a move would overwrite an operand. Leave the function to the other generator.
+        if y.reg >= 0 && ssa_read_from(s, y.start, y.reg) { s.failed = true; return; }
         ssa_note_move(s, false, y.start, ssa_loc(s, x.value, x.end - 1), ssa_loc(s, x.value, y.start), x.value, x.value, s.blocks[b].freq);
     }
     // Identify single-instruction SO_RET blocks whose incoming edges can move directly into SO_RET's fixed registers.
