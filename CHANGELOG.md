@@ -16,6 +16,12 @@ All notable changes to `wtime` are documented in this file.
   tables that the module never changes. With `--spectre-mitigations` each call
   still gets fresh memory.
 
+### Fixed
+
+- Optimized x64 code with more values than registers could overwrite a
+  floating-point operand just before its instruction read it, so that
+  `i32.trunc_sat_f32_u`, for example, converted another number.
+
 ## [0.18.61] - 2027-01-01
 
 ### Changed
