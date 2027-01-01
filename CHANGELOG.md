@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.62] - 2027-01-01
+
 ### Changed
 
 - x64 libraries from modules of 64 KiB and more use the optimizing compiler for
