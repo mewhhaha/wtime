@@ -2215,6 +2215,38 @@ fn ssa_resolve(s: Ssa&) {
         }
         ssa_note_move(s, false, y.start, ssa_loc(s, x.value, x.end - 1), ssa_loc(s, x.value, y.start), x.value, x.value, s.blocks[b].freq);
     }
+    // Identify single-instruction SO_RET blocks whose incoming edges can move directly into SO_RET's fixed registers.
+    for t in s.ra_layout {
+        s.blocks[t].pure_ret = false;
+        let blk = s.blocks[t];
+        if t == 0 || blk.phis >= 0 || blk.to != blk.from + 4 { continue; }
+        let c = s.ra_code[blk.from / 4];
+        if c.op != SO_RET || c.uses_len == 0 { continue; }
+        var ok = true;
+        for u in c.uses..c.uses + c.uses_len {
+            let x = s.ra_uses[u];
+            if x.fixed < 0 { ok = false; break; }
+            for u2 in c.uses..u {
+                if s.ra_uses[u2].value == x.value { ok = false; break; }
+            }
+            if !ok { break; }
+        }
+        if !ok { continue; }
+        for m in s.ra_moves {
+            if m.pos >= blk.from && m.pos < blk.to { ok = false; break; }
+        }
+        if !ok { continue; }
+        if blk.only < 0 {
+            var reach_preds: i64 = 0;
+            for k in 0..blk.preds {
+                let p = s.pred_pool[blk.pred + k];
+                if !ssa_reaches(s, p, t) { continue; }
+                reach_preds += 1;
+                if reach_preds > 2 || ssa_succ_count(s, p) != 1 { ok = false; break; }
+            }
+        }
+        if ok { s.blocks[t].pure_ret = true; }
+    }
     // Values of one part are at the same place at both ends of an edge.
     s.ra_parted.clear();
     s.ra_parted.resize(s.ra_words, 0);
@@ -2231,6 +2263,14 @@ fn ssa_resolve(s: Ssa&) {
             let single = ssa_succ_count(s, p) == 1;
             let place = if single { p * 2 + 1 } else { t * 2 };
             let freq = s.blocks[if single { p } else { t }].freq;
+            if s.blocks[t].pure_ret {
+                let c = s.ra_code[s.blocks[t].from / 4];
+                for u in c.uses..c.uses + c.uses_len {
+                    let x = s.ra_uses[u];
+                    ssa_note_move(s, true, place, ssa_loc(s, x.value, s.blocks[p].to - 1), x.fixed, x.value, x.value, freq);
+                }
+                continue;
+            }
             for w in 0..s.ra_words {
                 var bits = s.ra_live_in[t * s.ra_words + w] & s.ra_parted[w];
                 if above { bits &= s.ra_cut[t * s.ra_words + w]; }

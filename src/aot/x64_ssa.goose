@@ -147,6 +147,7 @@ struct SsaBlock {
     bare: bool = false,    // runs before the function has saved registers or made its frame
     entry: i64 = -1,       // the label that does that first, for jumps from such a block
     bare_ret: i64 = -1,    // bare return stub for a clean SO_RET block reached by both bare and framed paths
+    pure_ret: bool = false, // single-SO_RET block whose predecessors place operands directly into fixed return/tail regs
     placed: bool = false,
     moves: i64 = -1,       // moves at the start or the end
     tail: i64 = -1,        // the call that it ends with as a jump
