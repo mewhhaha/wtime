@@ -539,7 +539,7 @@ fn passes(l: i64, change: bool) -> bool {
         for _ in 65 {
             if v == 0 { break; }
             let o: i64 = ins[v].op;
-            if !(o == CHECK || is_load(o) || o == SELECT || o == BSWAP || o == LOW || (o >= 0x45 && o <= 0x6c) || (o >= 0x71 && o <= 0x7e) || (o >= 0x83 && o <= 0xa7) || o == 0xac || o == 0xad || (o >= 0xb2 && o <= 0xc4)) { return false; }
+            if !(o == CHECK || is_load(o) || only_value(o)) { return false; }
             v = ins[v].next;
         }
         if v != 0 { return false; }

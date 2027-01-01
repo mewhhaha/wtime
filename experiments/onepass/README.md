@@ -182,7 +182,7 @@ a few percent of 1 says little.
   scriptw and the 12 of pen's host that use wtime-aot pass with onepass in its place.
 - 294 modules made by wtime's generator tests give the same results as in V8.
 - 2,200 random programs of eight kinds (`check.py`) agree with wtime-aot, as do 320
-  with exceptions, 580 with vector instructions and 240 with loops over arrays and 400
+  with exceptions, 580 with vector instructions and 600 with loops over arrays and 400
   with many addresses that lie a constant apart, and 700 that put numbers together
   from bytes, choose values and step through arrays of records. Such programs found several wrong results on the way. Each new kind
   found faults that the older ones had missed, so a few are likely to be left.
@@ -199,7 +199,7 @@ a few percent of 1 says little.
   memories and atomics, GC, continuations, `exnref`, instructions that change tables.
 - Typed callbacks of libraries (`--typed-callbacks`).
   Embedding, component and Store interfaces, snapshots, debug information, profiles.
-- Host modules with a table, passive data or tags, and memories with pages of one
+- Host modules with a start function, a table, passive data or tags, and memories with pages of one
   byte.
 - Of WASI only reading and writing open files, the clock, arguments and exit, and
   only with a 32-bit memory.
