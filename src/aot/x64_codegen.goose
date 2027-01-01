@@ -4569,13 +4569,15 @@ fn x64_merge_parallel_chunks(
     grow_guards: bool,
 ) -> bool {
     let total_funcs = wdec::mod_total_funcs(m);
+    let registers = blobs.tag & X64_TAG_REGISTERS != 0;
     var fast_lbls: i64[>..] = [];
     fast_lbls.resize(total_funcs, -1);
     if !a.baseline || a.native_program {
         for bi in 0..m.bodies.len {
             let fidx = (m.imported_funcs as i64) + bi;
             let ty = m.subtypes[m.functions[bi]];
-            if !vs_is_fast_sig(m, ty) && !(a.native_program && ssa_signature(m, ty, 5)) { continue; }
+            if !vs_is_fast_sig(m, ty) && !(a.native_program && ssa_signature(m, ty, 5))
+                && !(registers && ssa_signature(m, ty, SSA_LIBRARY_RESULTS)) { continue; }
             fast_lbls[fidx] = x64_new_label(a);
         }
     }
@@ -4590,6 +4592,8 @@ fn x64_merge_parallel_chunks(
         for _ in 1..VS_SMALL_CHK_COUNT { let _ = x64_new_label(a); }
     }
     dispatch.resize(m.subtypes.len, -1);
+    var register_dispatch: i64[>..] = []; // calls through a table with everything in registers
+    register_dispatch.resize(m.subtypes.len, -1);
     let base_sym = 2 * total_funcs;
     let base_chk = base_sym + (if stack_trap >= 0 { 13 } else { 12 });
     let base_dispatch = base_chk + (if small_chk_base >= 0 { VS_SMALL_CHK_COUNT } else { 0 });
@@ -4675,8 +4679,14 @@ fn x64_merge_parallel_chunks(
                     main_lbl = small_chk_base + (sym - base_chk);
                 } else {
                     let ty = sym - base_dispatch;
-                    if dispatch[ty] < 0 { dispatch[ty] = x64_new_label(a); }
-                    main_lbl = dispatch[ty];
+                    if ty >= m.subtypes.len {
+                        let rt = ty - m.subtypes.len;
+                        if register_dispatch[rt] < 0 { register_dispatch[rt] = x64_new_label(a); }
+                        main_lbl = register_dispatch[rt];
+                    } else {
+                        if dispatch[ty] < 0 { dispatch[ty] = x64_new_label(a); }
+                        main_lbl = dispatch[ty];
+                    }
                 }
                 a.fixups.push(X64Fixup { pos: code_base + fpos, label: main_lbl, kind: 0 });
             }
@@ -4718,6 +4728,16 @@ fn x64_merge_parallel_chunks(
             }
             a.labels[func_lbls[fidx]] = a.labels[traps.unreachable];
         }
+    }
+    var targets: bool[>..] = [];
+    for label, ty in register_dispatch {
+        if label < 0 { continue; }
+        if targets.len == 0 {
+            targets = x64_referenced(m, func_lbls.len);
+            for l, f in fast_lbls { if l >= 0 && a.labels[l] < 0 { a.labels[l] = a.labels[traps.unreachable]; } }
+        }
+        x64_bind(a, label);
+        ssa_dispatch(fast_lbls, targets, a, m, ty as u32, traps.bad_call);
     }
     return true;
 }
@@ -4823,6 +4843,13 @@ fn x64_sums_calls(a: const X64Asm&, m: const wdec::Module&, start: i64, end: i64
     return false;
 }
 
+fn x64_any_sums_calls(a: const X64Asm&, m: const wdec::Module&, bi: i64) -> bool {
+    let body = m.bodies[bi];
+    let end = body.insns_start + body.insns_len;
+    for ip in body.insns_start..end { if m.insns[ip].opcode == 0x03 && x64_sums_calls(a, m, ip, end) { return true; } }
+    return false;
+}
+
 // Leaves a function to the usual generator if that has much faster code for one of its loops, together with the
 // functions that such a loop calls.
 fn x64_leave_loops(a: const X64Asm&, m: const wdec::Module&, bi: i64, canon: i32[:], leave: bool[>..]&) {
@@ -4859,6 +4886,20 @@ fn x64_replaces_loop(a: const X64Asm&, m: const wdec::Module&, bi: i64) -> bool 
     var sparse = SparsePlanSet {};
     sparse_analyze_func(m, bi, sparse);
     return sparse.plans.len > 0;
+}
+
+// The same for the loops that it only replaces where R13 holds the length of memory.
+fn x64_replaces_more(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64) -> bool {
+    let body = m.bodies[bi];
+    let end = body.insns_start + body.insns_len;
+    for ip in body.insns_start..end {
+        if m.insns[ip].opcode != 0x03 { continue; }
+        let code = m.insns[ip..end];
+        if x64_word_hash_loop(a, vs, [], code, true) || x64_axpy_loop(a, vs, [], code, true) || heap_walk(a, vs, [], code, -1, true) { return true; }
+        var escape = EscapeLoop { .. };
+        if a.isa >= 3 && (x64_gemm_loop(a, vs, [], code, false, true) || x64_byte_loop(a, vs, [], code, false, true) || x64_match_escape(m, bi, code, escape)) { return true; }
+    }
+    return false;
 }
 
 // The offset in memory 0 that most instructions address with a small distance above it, or 0 if few do. Goose programs keep
@@ -4941,7 +4982,7 @@ fn compile_x64_emit_opt_bodies(
         a.small_chk_used = [0, 0, 0];
     }
     // Programs and libraries with guard pages go through the optimizing compiler where it pays and can handle a function.
-    let ssa_library = library && a.free_r13_r14 && a.implicit_guards && stack_trap >= 0;
+    let ssa_library = library && a.free_r13_r14 && stack_trap >= 0;
     let program = !cdylib && !library && stack_trap < 0 && allow_fast_tail && ssa_program(a, m);
     let use_ssa = (ssa_library || program) && !a.exceptions && !a.native_gc && !a.baseline && !a.small
         && !spectre && !debug_info && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !a.windows_abi && !host_tail
@@ -5178,7 +5219,7 @@ fn compile_x64_emit_all(
         && !m.memories[0].shared
         && m.memories[0].index_type == wtype::IndexType.I64
         && m.memories[0].page_size_log2 == 16;
-    if library { x64_free_library_registers(a,m,guards,spectre,debug_info,thread,pgo,pblobs != null,session); }
+    if library { x64_free_library_registers(a,m,guards,spectre,debug_info,thread,pgo,pblobs,session); }
     a.implicit_guards = implicit_guards;
     a.implicit_guards64 = implicit_guards64;
     a.trusted64 = implicit_guards64 && x64_trusted_memory;
@@ -5765,16 +5806,60 @@ fn compile_x64_emit_all(
 // stubs come before the functions and need to know this too. The standalone
 // layout starts at 1024.
 fn x64_free_library_registers(a: X64Asm&, m: const wdec::Module&, guards: bool, spectre: bool, debug_info: bool, thread: i64,
-    pgo: const Pgo&?, parallel: bool, session: StoreSession&?) {
+    pgo: const Pgo&?, blobs: const X64ParallelBlobs&?, session: StoreSession&?) {
     let cache_session = session;
     let incremental = if cache_session { cache_session.enabled } else { false };
-    if !guards || a.direct_exports || a.windows_abi || spectre || a.recording_layout || a.platform_call >= 0 || thread >= 0
-        || a.native_gc || a.exceptions || a.baseline || debug_info || a.small || pgo != null || parallel || incremental
-        || m.imported_memories != 0 || m.memories.len != 1 || m.memories[0].shared
-        || m.memories[0].index_type != wtype::IndexType.I32 || m.memories[0].page_size_log2 != 16 { return; }
+    if a.direct_exports || a.windows_abi || spectre || a.recording_layout || a.platform_call >= 0 || thread >= 0
+        || a.native_gc || a.exceptions || a.baseline || debug_info || a.small || pgo != null || incremental
+        || !x64_library_memory(m) { return; }
+    // The pieces of a large library are compiled already, and the main thread has decided this for them. A small one without
+    // guard pages keeps the length of memory in R13 for the loops that become vector code.
+    if blobs { if blobs.tag & X64_TAG_REGISTERS == 0 { return; } } else if !guards { return; }
+    x64_use_library_registers(a);
+}
+const X64_TAG_REGISTERS: i64 = 0x4000;
+
+fn x64_library_memory(m: const wdec::Module&) -> bool {
+    return m.imported_memories == 0 && m.memories.len == 1 && !m.memories[0].shared
+        && m.memories[0].index_type == wtype::IndexType.I32 && m.memories[0].page_size_log2 == 16;
+}
+
+fn x64_use_library_registers(a: X64Asm&) {
     a.mem0_len_slot = XL_LENGTH;
     a.globals_offset = 128;
     a.free_r13_r14 = true;
+}
+
+// Whether a function of a large library without guard pages gets R13 and R14 as in a small one, because that makes vector
+// code of a loop. It must not call anything, and take and give everything in registers.
+fn x64_holds_registers(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64) -> bool {
+    let ty = m.subtypes[m.functions[bi]];
+    var scalars: i64 = 0;
+    for k in 0..ty.len1 { if m.val_types[ty.start1 + k].kind != wtype::ValKind.V128 { scalars += 1; } }
+    if scalars > VS_FAST_ARGS.len || !vs_is_fast_sig(m, ty) || !x64_replaces_more(a, vs, m, bi) { return false; }
+    let body = m.bodies[bi];
+    for ip in body.insns_start..body.insns_start + body.insns_len {
+        let op = m.insns[ip].opcode;
+        if op >= 0x10 && op <= 0x15 || op == 0x40 { return false; }
+    }
+    return true;
+}
+
+// The register entry of such a function.
+fn x64_hold_registers(a: X64Asm&, entry: i64, inner: i64) {
+    x64_align_entry(a);
+    x64_bind(a, entry);
+    a.last_push_end = -1;
+    x64_push(a, R13);
+    x64_push(a, R14);
+    x64_sub_ri(a, true, RSP, 8);
+    x64_mov_rm(a, true, R13, R15, XL_LENGTH);
+    x64_lea_disp(a, R14, R15, 128);
+    x64_call(a, inner);
+    x64_add_ri(a, true, RSP, 8);
+    x64_pop(a, R14);
+    x64_pop(a, R13);
+    x64_ret(a);
 }
 
 fn compile_x64_after_imports(
@@ -6073,7 +6158,7 @@ fn compile_x64_with_labels<Finish,Bind>(
         if !wtype::err_is_ok(e) { return e; }
         a.host_init = extra.init;
     }
-    if library { x64_free_library_registers(a,m,guards,spectre,debug_info,thread,pgo,pblobs != null,session); }
+    if library { x64_free_library_registers(a,m,guards,spectre,debug_info,thread,pgo,pblobs,session); }
     var shared_callbacks: i64[>..] = [];
     if library && m.imported_funcs >= 128 { shared_callbacks.resize(m.subtypes.len,-1); }
     // Bind import stubs

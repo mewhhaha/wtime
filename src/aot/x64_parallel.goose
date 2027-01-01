@@ -400,6 +400,8 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
     local_a.trusted64 = (tag & 0x2000) != 0;
     local_a.import_ref_state = if (tag & 0x1000) != 0 { 2 } else { 1 };
     if library { local_a.profile_base = 24; }
+    let registers = (tag & X64_TAG_REGISTERS) != 0;
+    if registers { x64_use_library_registers(local_a); }
     if !baseline && static_table0_ok {
         x64_init_static_table0(local_a, m, true);
     }
@@ -553,6 +555,8 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
     let memmove_lbl: i64 = if m.memories.len > 0 { memmove_sym } else { -1 };
     var dispatch: i64[>..] = [];
     for _ in 0..m.subtypes.len { dispatch.push(x64_new_label(local_a)); }
+    var register_dispatch: i64[>..] = [];
+    for _ in 0..m.subtypes.len { register_dispatch.push(x64_new_label(local_a)); }
 
     var all_cold_stubs = ColdStubPool {
         allow_traps: !library && !baseline,
@@ -583,7 +587,7 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
     var fold_dead: bool[>..] = [];
     var fold_out: wdec::Instruction[>..] = [];
     // Loops go through the optimizing generator, in a large program only those that are likely to take much of the time.
-    let use_ssa = !library && direct_tails && ssa_program(local_a, m);
+    let use_ssa = registers || !library && direct_tails && ssa_program(local_a, m);
     var ssa = Ssa {};
     // Functions with loops have a register entry even if the other generator cannot make one for their type. Only the
     // optimizing generator calls it.
@@ -594,7 +598,7 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
             let fidx = (m.imported_funcs as i64) + bi;
             let ty = m.subtypes[m.functions[bi]];
             let same = if canon[bi] >= 0 { canon[bi] as i64 } else { bi };
-            if live_funcs[same] & LIVE_LOOP != 0 && !vs_is_fast_sig(m, ty) && ssa_signature(m, ty, 5) { reg_lbls[fidx] = total_funcs + fidx; }
+            if registers && ssa_signature(m, ty, SSA_LIBRARY_RESULTS) || !library && live_funcs[same] & LIVE_LOOP != 0 && !vs_is_fast_sig(m, ty) && ssa_signature(m, ty, 5) { reg_lbls[fidx] = total_funcs + fidx; }
         }
     }
 
@@ -675,7 +679,7 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
             chunk_insns += m.budget.instructions;
             if !want_compile { continue; }
         }
-        let lean = use_ssa && (if deep { ssa_worth(m, bi) } else { live_funcs[bi] & LIVE_LOOP != 0 });
+        let lean = registers && live_funcs[bi] & LIVE_LOOP != 0 || use_ssa && (if deep { ssa_worth(m, bi) } else { live_funcs[bi] & LIVE_LOOP != 0 });
         if !baseline && local_a.small { let _ = x64_scalarize_body(m, bi, false); }
         else if !baseline && library {
             let _ = x64_library_body(m, bi, false, deep, fold, fold_values, fold_plan, fold_dead, fold_out);
@@ -686,20 +690,37 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
         }
         let fidx = (m.imported_funcs as i64) + bi;
         let register = reg_lbls[fidx];
-        if lean && register >= 0 && !x64_replaces_loop(local_a, m, bi)
-            && ssa_body(ssa, local_a, m, bi, func_lbls, reg_lbls, traps, all_cold_stubs) {
+        // What the main thread has noted of the short functions in a library holds for the code of the other generator.
+        let leave = library && (fast_lbls[fidx] >= 0 || x64_any_sums_calls(local_a, m, bi));
+        let hold = registers && !implicit_guards && register >= 0 && x64_holds_registers(local_a, worker_vs, m, bi);
+        if lean && !leave && !hold && register >= 0 && !x64_replaces_loop(local_a, m, bi)
+            && ssa_body(ssa, local_a, m, bi, func_lbls, reg_lbls, traps, all_cold_stubs, stack_trap, library, register_dispatch) {
             body_ids.push(bi as u32);
             body_fn_offs.push(local_a.labels[func_lbls[fidx]] as u32);
             body_fast_offs.push(local_a.labels[register] as u32);
             continue;
         }
-        if register >= 0 && fast_lbls[fidx] < 0 { ssa_register_entry(reg_lbls, local_a, m, fidx, func_lbls[fidx], false); }
+        if register >= 0 && fast_lbls[fidx] < 0 && !hold { ssa_register_entry(reg_lbls, local_a, m, fidx, func_lbls[fidx], library, if registers { 2 } else { 0 }); }
         if fast_lbls[fidx] < 0 { x64_align_entry(local_a); }
+        let entry = fast_lbls[fidx];
+        let stack_entry = func_lbls[fidx];
+        if hold {
+            fast_lbls[fidx] = x64_new_label(local_a);
+            func_lbls[fidx] = x64_new_label(local_a);
+            local_a.free_r13_r14 = false;
+        }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
             guard_funcs, false, &all_cold_stubs, [], fast_lbls, -1, &worker_vs, &worker_sc);
         if !wtype::err_is_ok(ce) {
             return false;
+        }
+        if hold {
+            local_a.free_r13_r14 = true;
+            x64_hold_registers(local_a, register, fast_lbls[fidx]);
+            fast_lbls[fidx] = entry;
+            func_lbls[fidx] = stack_entry;
+            ssa_stack_entry(reg_lbls, local_a, m, fidx, stack_entry, true);
         }
         body_ids.push(bi as u32);
         body_fn_offs.push(local_a.labels[func_lbls[fidx]] as u32);
@@ -840,7 +861,7 @@ fn try_compile_x64_parallel(
         || options.generate != 0 || options.profile != 0 || raw.len < parallel_bytes(options, true) {
         return false, wtype::err_ok();
     }
-    let graphs = !options.cdylib && !options.baseline && !options.small;
+    var graphs = !options.baseline && !options.small;
     var avail = wtype::map_available();
     var lanes: i64 = if avail > 0 { avail } else { 1 };
     let req = if options.jobs != 0 { x64_parse_jobs(argv[options.jobs]) } else { 0 };
@@ -935,9 +956,16 @@ fn try_compile_x64_parallel(
     var has_imp_ref = false;
     var tails: TailEdge[>..] = [];
     var busy: BusyBody[>..] = [];
-    let tails_known = x64_compute_live_raw_imp(raw, m_out, blobs.live, has_imp_ref, tails, busy);
-    if raw.len > X64_DEEP_BYTES { x64_pick_busy(blobs.live, busy); }
-    let tag = (if implicit_guards64 && x64_trusted_memory { 0x2000 } else { 0 }) | (if has_imp_ref { 0x1000 } else { 0 }) | (if options.compress { 0x800 } else { 0 }) | (if static_t0 { 0x400 } else { 0 }) | (if implicit_guards64 { 0x200 } else { 0 }) | (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
+    var edges: CallEdge[>..] = [];
+    let tails_known = x64_compute_live_raw_imp(raw, m_out, blobs.live, has_imp_ref, tails, busy, edges);
+    let registers = options.cdylib && !baseline && !options.small && x64_library_memory(m_out);
+    if options.cdylib { graphs = registers; }
+    if registers {
+        x64_pick_called(m_out, blobs.live, edges, if tails_known { CALLED_SHARE } else { 0 });
+        x64_pick_busy(blobs.live, busy, true, BUSY_LIBRARY);
+    } else if !options.cdylib && raw.len > X64_DEEP_BYTES { x64_pick_busy(blobs.live, busy); }
+    let tag = (if implicit_guards64 && x64_trusted_memory { 0x2000 } else { 0 }) | (if has_imp_ref { 0x1000 } else { 0 }) | (if options.compress { 0x800 } else { 0 }) | (if static_t0 { 0x400 } else { 0 }) | (if implicit_guards64 { 0x200 } else { 0 }) | (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 })
+        | (if registers { X64_TAG_REGISTERS } else { 0 });
     x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
     var owner: i32[>..] = [];
     let pieces = x64_piece_count(m_out, blobs.live, blobs.canon, graphs);

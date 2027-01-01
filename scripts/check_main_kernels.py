@@ -19,14 +19,16 @@ KERNELS = {
     "matmul_f64": (64, 50, "d439b84aa68434e6"),
     "heapsort_i32": (2048, 25, "2fa61a2b53989045"),
 }
+# The same kernels in modules that are compiled in parallel.
+PARALLEL = {"ecs_parallel" if name == "ecs_kernel" else name + "_parallel": name for name in KERNELS}
 
 
-def parallel_ecs(root):
+def parallel_module(root, name):
     # Keep the original exports, bodies and call indices. Additional unused
     # bodies and a custom section cross both parallel compilation thresholds.
     from check_x64_sparse import sec
 
-    source = subprocess.check_output(["wasm2wat", FIXTURES / "ecs_kernel.wasm"], text=True)
+    source = subprocess.check_output(["wasm2wat", FIXTURES / (name + ".wasm")], text=True)
     extra = "".join(f"(func (param i32) (result i32) (i32.add (local.get 0) (i32.const {i})))"
                     for i in range(24))
     wat, wasm = root / "parallel.wat", root / "parallel.wasm"
@@ -70,7 +72,7 @@ def main():
     parser.add_argument("--before", type=Path, help="interleave a previous Goose compiler")
     parser.add_argument("--backend", choices=["x64", "c", "both"], default="both")
     parser.add_argument("--target-cpu", default="native")
-    parser.add_argument("--only", choices=[*KERNELS, "ecs_parallel"], nargs="+")
+    parser.add_argument("--only", choices=[*KERNELS, *PARALLEL], nargs="+")
     parser.add_argument("--jobs", type=int, default=0, help="compiler workers, 0 for automatic")
     parser.add_argument("--cpu", type=int, help="pin execution only, leaving compiler workers unpinned")
     parser.add_argument("--rounds", type=int, default=7)
@@ -91,9 +93,9 @@ def main():
         driver = root / "driver"
         subprocess.run(["cc", "-O2", FIXTURES / "benchmark.c", "-ldl", "-o", driver], check=True)
         for name in args.only or KERNELS:
-            parallel = name == "ecs_parallel"
-            arg, iters, expected = KERNELS["ecs_kernel" if parallel else name]
-            wasm = parallel_ecs(root) if parallel else FIXTURES / (name + ".wasm")
+            parallel = name in PARALLEL
+            arg, iters, expected = KERNELS[PARALLEL.get(name, name)]
+            wasm = parallel_module(root, PARALLEL[name]) if parallel else FIXTURES / (name + ".wasm")
             samples = {}
             report["kernels"][name] = dict(wasm=digest(wasm), arg=arg, iterations=iters,
                                            checksum=expected, samples=samples)

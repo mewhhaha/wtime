@@ -1410,7 +1410,7 @@ fn ssa_emit_ops(
                 else if ssa_is_memory(l) { x64_alu_rm(a, true, 0x39, R13, RSP, ssa_offset(s, l)); }
                 else { s.failed = true; }
             }
-            x64_jcc(a, CC_AE, traps.bounds);
+            x64_jcc(a, if s.values[c.value].scale == 1 { CC_A } else { CC_AE }, traps.bounds);
         } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
         else if c.op == SO_CLEAR { ssa_emit_clear(s, a, v, pos); }
         else if ssa_loads(c.op) { ssa_emit_load(s, a, v, pos); }
@@ -1859,14 +1859,16 @@ fn ssa_prepare(s: Ssa&, a: X64Asm&, m: const wdec::Module&, fast_lbls: const i64
 fn ssa_start_module(s: Ssa&, a: const X64Asm&, m: const wdec::Module&, stack_trap: i64, library: bool) {
     s.far = if a.view > 0x7FFFFFFF { a.view } else { 0 };
     s.memory64 = m.memories[0].index_type == wtype::IndexType.I64;
-    s.guarded = !a.trusted64;
     s.library = library;
+    s.exact = library && !a.implicit_guards;
+    // A load never stops the program itself where a check comes before it.
+    s.guarded = !a.trusted64 && !s.exact;
     s.checks = s.memory64 && !a.trusted64;
     s.isa = a.isa;
     s.least = m.memories[0].limits.min << m.memories[0].page_size_log2;
     s.stack_trap = stack_trap;
     s.cas_func = -1;
-    if !s.guarded {
+    if a.trusted64 {
         var imp_f: i64 = 0;
         for imp in m.imports {
             if imp.kind != wdec::ImportKindTag.Func && imp.kind != wdec::ImportKindTag.ExactFunc { continue; }
@@ -1900,13 +1902,14 @@ fn ssa_program(a: const X64Asm&, m: const wdec::Module&) -> bool {
 }
 
 // For one function of a program whose other functions are not decoded. It has a register entry in labels.
-fn ssa_body(s: Ssa&, a: X64Asm&, m: const wdec::Module&, bi: i64, func_lbls: const i64[:], fast_lbls: const i64[:], traps: X64Traps, stubs: ColdStubPool&) -> bool {
+fn ssa_body(s: Ssa&, a: X64Asm&, m: const wdec::Module&, bi: i64, func_lbls: const i64[:], fast_lbls: const i64[:], traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64 = -1, library: bool = false, dispatch: const i64[:] = []) -> bool {
     if s.writes.len == 0 {
-        ssa_start_module(s, a, m, -1, false);
+        ssa_start_module(s, a, m, stack_trap, library);
+        s.dispatch.append(dispatch);
         s.writes.resize(func_lbls.len, true);
         s.labels.append(fast_lbls);
         for t, i in m.functions {
-            if !ssa_signature(m, m.subtypes[t], 5) { s.labels[(m.imported_funcs as i64) + i] = -1; }
+            if !ssa_signature(m, m.subtypes[t], if library { SSA_LIBRARY_RESULTS } else { 5 }) { s.labels[(m.imported_funcs as i64) + i] = -1; }
         }
     }
     if !ssa_compile(s, a, m, bi, traps, func_lbls, stubs) { return false; }

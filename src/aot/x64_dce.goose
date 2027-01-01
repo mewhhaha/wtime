@@ -179,6 +179,7 @@ const DCE_OP_KIND: u8[256] = [
 ];
 
 struct TailEdge { from: i64, to: i64 }
+struct CallEdge { from: i32, to: i32, looped: bool }
 
 // How much a function is likely to do: the bytes of its loops, or half of all without a loop, for each call in them. A call
 // that never returns, as to report a failed check, does not count.
@@ -193,7 +194,7 @@ const LIVE_LOOP: u8 = 2;
 const LIVE_BLOCKS: u32 = 2;
 
 fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
-                     live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&, tails: TailEdge[>..]&, busy: BusyBody[>..]&) -> bool {
+                     live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&, tails: TailEdge[>..]&, busy: BusyBody[>..]&, edges: CallEdge[>..]&) -> bool {
     let sp = m.bodies[bi].body_span;
     var p = sp.start;
     let end = sp.end;
@@ -290,6 +291,7 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
             if fidx >= imp_funcs {
                 let tbi = (fidx - imp_funcs) as i64;
                 if op == 0x12 { tails.push(TailEdge { from: bi, to: tbi }); }
+                if op != 0xD2 && tbi < nbodies { edges.push(CallEdge { from: bi as! i32, to: tbi as! i32, looped: loop_open >= 0 }); }
                 if tbi < nbodies && live[tbi] == 0 {
                     live[tbi] = 1;
                     work.push(tbi);
@@ -589,7 +591,7 @@ fn x64_table0_immutable_raw(raw: const u8[:], m: const wdec::Module&) -> bool {
 // Compute reachable defined bodies (and whether any imported function is referenced via ref.func)
 // from raw Wasm bytes (for parallel mode). Must be called before m.insns is cleared.
 // False means a body was not understood: everything is live and `tails` is incomplete.
-fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&, has_imp_ref: bool&, tails: TailEdge[>..]&, busy: BusyBody[>..]&) -> bool {
+fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&, has_imp_ref: bool&, tails: TailEdge[>..]&, busy: BusyBody[>..]&, edges: CallEdge[>..]&) -> bool {
     live.clear();
     live.resize(m.bodies.len, 0);
     has_imp_ref = false;
@@ -603,7 +605,7 @@ fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>
     while head < work.len {
         let bi = work[head];
         head += 1;
-        if !dce_scan_raw_body(raw, m, bi, live, work, has_imp_ref, tails, busy) {
+        if !dce_scan_raw_body(raw, m, bi, live, work, has_imp_ref, tails, busy, edges) {
             for i in 0..live.len { live[i] = 1; }
             if m.imported_funcs > 0 { has_imp_ref = true; }
             return false;
@@ -616,23 +618,64 @@ fn x64_compute_live_raw(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&
     var unused = false;
     var tails: TailEdge[>..] = [];
     var busy: BusyBody[>..] = [];
-    let _ = x64_compute_live_raw_imp(raw, m, live, unused, tails, busy);
+    var edges: CallEdge[>..] = [];
+    let _ = x64_compute_live_raw_imp(raw, m, live, unused, tails, busy, edges);
 }
 
 // Leaves LIVE_LOOP to the functions of a program of more than X64_DEEP_BYTES that go through the optimizing generator: the
 // busiest ones, until the time for that is used up. In a smaller program that is every function with a loop.
-fn x64_pick_busy(live: u8[>..]&, busy: BusyBody[>..]&) {
-    for i in 0..live.len { live[i] &= ~LIVE_LOOP; }
+fn x64_pick_busy(live: u8[>..]&, busy: BusyBody[>..]&, keep: bool = false, most: i64 = BUSY_BLOCKS) {
+    if !keep { for i in 0..live.len { live[i] &= ~LIVE_LOOP; } }
     sort(busy[..]) { a, b => a.score > b.score || a.score == b.score && a.body < b.body };
-    var left = BUSY_BLOCKS;
+    var left = most;
     for x in busy {
-        if x.blocks > left { continue; }
+        if x.blocks > left || live[x.body] & LIVE_LOOP != 0 { continue; }
         left -= x.blocks;
         live[x.body] |= LIVE_LOOP;
     }
 }
 const BUSY_LEAST: i64 = 150;
+
+// Leaves LIVE_LOOP to the functions of a library that go through the optimizing generator. Unlike a program from goosew, a
+// library often spends its time in functions without a loop that are called from many places. So this estimates how often
+// each function runs from the calls in the module, and takes the busiest for their size until `share` percent of the code
+// or CALLED_BYTES are used up.
+fn x64_pick_called(m: const wdec::Module&, live: u8[>..]&, edges: const CallEdge[:], share: i64) {
+    let n = live.len;
+    var runs: f64[>..] = [];
+    runs.resize(n, 1.0);
+    var next: f64[>..] = [];
+    for _ in 0..CALLED_ROUNDS {
+        next.clear();
+        next.resize(n, 1.0);
+        // What nothing calls runs once, and the others as often as their callers say.
+        for e in edges { next[e.to] = 0.0; }
+        for e in edges { next[e.to] += if e.looped { runs[e.from] } else { runs[e.from] * 0.25 }; }
+        for x, i in next { runs[i] = min(x, 1e9); }
+    }
+    var order: BusyBody[>..] = [];
+    var left: i64 = 0;
+    for bi in 0..n {
+        if live[bi] == 0 { continue; }
+        let size = m.bodies[bi].body_span.end - m.bodies[bi].body_span.start;
+        let often = runs[bi];
+        live[bi] &= ~LIVE_LOOP;
+        left += size;
+        order.push(BusyBody { body: bi, score: min(often * often * 1e6 / ((size + 100) as f64), 1e18) as! i64, blocks: size });
+    }
+    sort(order[..]) { a, b => a.score > b.score || a.score == b.score && a.body < b.body };
+    left = min(left * share / 100, CALLED_BYTES);
+    for x in order {
+        if x.blocks > left { continue; }
+        left -= x.blocks;
+        live[x.body] |= LIVE_LOOP;
+    }
+}
+const CALLED_ROUNDS: i64 = 6;
+const CALLED_SHARE: i64 = 40;
+const CALLED_BYTES: i64 = 1800000; // so that the time for this does not grow with the library
 const BUSY_BLOCKS: i64 = 5000;
+const BUSY_LIBRARY: i64 = 12000;
 
 // Compute canonical body index for identical live Wasm bodies from raw bytes (Wasm-level ICF).
 fn x64_compute_canon_raw(raw: const u8[:], m: const wdec::Module&, live: const u8[:], canon: i32[>..]&) {

@@ -57,42 +57,43 @@ fn heap_choose(h: HeapWalk&, c: const wdec::Instruction[:], child: u32, swap: u3
         heap_arg(h,c,0x20,v) && heap_arg(h,c,0x21,best) && heap_op(h,c,0xb);
 }
 
-fn heap_walk(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], c: const wdec::Instruction[:], done: i64) {
+fn heap_walk(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], c: const wdec::Instruction[:], done: i64, probe: bool = false) -> bool {
     var h = HeapWalk {};
-    if c.len < 12 || !heap_op(h,c,3) || (c[0].u64_val as! i64) != -64 { return; }
+    if c.len < 12 || !heap_op(h,c,3) || (c[0].u64_val as! i64) != -64 { return false; }
     let cur = heap_local(h,c,0x20);
     if cur < 0 || !heap_arg(h,c,0x41,1) || !heap_op(h,c,0x74) ||
-       !heap_arg(h,c,0x41,1) || !heap_op(h,c,0x6a) { return; }
+       !heap_arg(h,c,0x41,1) || !heap_op(h,c,0x6a) { return false; }
     let child = heap_local(h,c,0x21);
-    if child < 0 || !heap_arg(h,c,0x20,child as u32) { return; }
+    if child < 0 || !heap_arg(h,c,0x20,child as u32) { return false; }
     let end = heap_local(h,c,0x20);
-    if end < 0 || !heap_op(h,c,0x4f) || !heap_arg(h,c,0xd,1) || !heap_arg(h,c,0x20,cur as u32) { return; }
+    if end < 0 || !heap_op(h,c,0x4f) || !heap_arg(h,c,0xd,1) || !heap_arg(h,c,0x20,cur as u32) { return false; }
     let swap = heap_local(h,c,0x21);
-    if swap < 0 || !heap_element(h,c,cur as u32,false) { return; }
+    if swap < 0 || !heap_element(h,c,cur as u32,false) { return false; }
     let best = heap_local(h,c,0x21);
-    if best < 0 || !heap_element(h,c,child as u32,false) { return; }
+    if best < 0 || !heap_element(h,c,child as u32,false) { return false; }
     let left = heap_local(h,c,0x21);
     if left < 0 || !heap_choose(h,c,child as u32,swap as u32,best as u32,left as u32,false) ||
        !heap_index(h,c,child as u32,true) || !heap_arg(h,c,0x20,end as u32) || !heap_op(h,c,0x49) ||
-       !heap_op(h,c,4) || (c[h.pos-1].u64_val as! i64) != -64 || !heap_element(h,c,child as u32,true) { return; }
+       !heap_op(h,c,4) || (c[h.pos-1].u64_val as! i64) != -64 || !heap_element(h,c,child as u32,true) { return false; }
     let right = heap_local(h,c,0x21);
     if right < 0 || !heap_choose(h,c,child as u32,swap as u32,best as u32,right as u32,true) ||
        !heap_op(h,c,0xb) || !heap_arg(h,c,0x20,swap as u32) || !heap_arg(h,c,0x20,cur as u32) ||
-       !heap_op(h,c,0x46) || !heap_arg(h,c,0xd,1) || !heap_element(h,c,cur as u32,false) { return; }
+       !heap_op(h,c,0x46) || !heap_arg(h,c,0xd,1) || !heap_element(h,c,cur as u32,false) { return false; }
     let tmp = heap_local(h,c,0x21);
     if tmp < 0 || !heap_element(h,c,cur as u32,false,best) || !heap_element(h,c,swap as u32,false,tmp) ||
        !heap_arg(h,c,0x20,swap as u32) || !heap_arg(h,c,0x21,cur as u32) ||
        !heap_arg(h,c,0xc,0) || !heap_op(h,c,0xb) || !heap_op(h,c,0xb) || !heap_op(h,c,0xb) ||
-       h.pos != c.len { return; }
+       h.pos != c.len { return false; }
     let ids: i64[8] = [cur,child,end,swap,best,left,right,tmp];
     for i in ids.len {
-        for j in i { if ids[i] == ids[j] { return; } }
+        for j in i { if ids[i] == ids[j] { return false; } }
     }
+    if probe { return true; }
     let required = vs_reg_bit(R14) | vs_reg_bit(RBX) | vs_reg_bit(R8) | vs_reg_bit(R9) | vs_reg_bit(R10) | vs_reg_bit(RSI);
-    if (vs.pinned_mask & required) != required || vs.min_mem0_bytes <= (h.base as u64) { return; }
+    if (vs.pinned_mask & required) != required || vs.min_mem0_bytes <= (h.base as u64) { return false; }
     let max_n = (vs.min_mem0_bytes-(h.base as u64))/4;
     let cap = if max_n > 0x3fffffff { 0x3fffffff } else { max_n };
-    if cap < 2 { return; }
+    if cap < 2 { return false; }
     let order: u8[4] = [CC_L,CC_B,CC_G,CC_A];
     let fallback = x64_new_label(a);
     sparse_load_local32(a,vs,offsets,RAX,cur as u32);
@@ -104,6 +105,7 @@ fn heap_walk(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], c: const w
     x64_jcc(a,CC_AE,fallback);
     emit_heap_walk(a,order[h.order-0x48],h.base as i32,done);
     x64_bind(a,fallback);
+    return true;
 }
 
 // Four-byte element at [rbx + index*4 + offset].

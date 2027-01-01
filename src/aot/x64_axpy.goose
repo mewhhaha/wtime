@@ -20,10 +20,10 @@ fn axpy_memory(ins: const wdec::Instruction&, op: u16) -> bool {
 
 // Consume whole vectors of dst[i] += scale * src[i] before the ordinary
 // loop header. Only i changes. The scalar loop handles tails and traps.
-fn x64_axpy_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:]) {
+fn x64_axpy_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:], probe: bool = false) -> bool {
     if code.len < 32 || (code[0].u64_val as! i64) != -64 ||
         code[1].opcode != 0x20 || code[2].opcode != 0x20 || code[3].opcode != 0x4f ||
-        code[4].opcode != 0x0d || code[4].a != 1 { return; }
+        code[4].opcode != 0x0d || code[4].a != 1 { return false; }
     let cursor = code[1].a;
     let limit = code[2].a;
     let dst = code[5].a;
@@ -36,7 +36,8 @@ fn x64_axpy_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
         code[26].opcode != 0x20 || code[26].a != cursor || code[27].opcode != 0x41 ||
         code[27].a != 1 || code[28].opcode != 0x6a || code[29].opcode != 0x21 ||
         code[29].a != cursor || code[30].opcode != 0x0c || code[30].a != 0 ||
-        code[31].opcode != 0x0b { return; }
+        code[31].opcode != 0x0b { return false; }
+    if probe { return true; }
 
     let lanes: i32 = if a.isa >= 4 { 8 } else if a.isa >= 3 { 4 } else { 2 };
     let scalar = x64_new_label(a);
@@ -98,6 +99,7 @@ fn x64_axpy_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
     sparse_store_local32(a,vs,offsets,cursor,RAX);
     x64_bind(a,scalar);
     vs_bound_kill(vs,cursor);
+    return true;
 }
 
 fn gemm_vex3(a: X64Asm&, r: u8, x: u8, b: u8, m: u8, w: u8, vvvv: u8, l: u8, pp: u8, op: u8) {
@@ -304,13 +306,13 @@ fn x64_gemm_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
 
     let lids: u32[8] = [n_loc, i_loc, k_loc, j_loc, a_row, b_row, c_row, aik_loc];
     for ii in 8 {
-        if !vs_is_scalar_local(offsets, lids[ii]) { return false; }
+        if offsets.len > 0 && !vs_is_scalar_local(offsets, lids[ii]) { return false; }
         for jj in ii { if lids[ii] == lids[jj] { return false; } }
     }
     if a_base > 0x7fffffff || b_base > 0x7fffffff || c_base > 0x7fffffff { return false; }
     let max_base = if a_base >= b_base && a_base >= c_base { a_base }
                    else if b_base >= c_base { b_base } else { c_base };
-    if vs.min_mem0_bytes <= max_base { return false; }
+    if offsets.len > 0 && vs.min_mem0_bytes <= max_base { return false; }
     if probe { return true; }
     let cap = if vs.min_mem0_bytes > 0x7fffffff { 0x7fffffff as u64 } else { vs.min_mem0_bytes };
 
@@ -664,13 +666,13 @@ fn x64_gemm_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
 // Prefix-accelerate counted 64-bit word multiplicative-XOR hash loops:
 // h = (h ^ mem64[base + (i << 3)]) * prime64.
 // Consumes up to limit - 1 so the final scalar iteration materializes temps.
-fn x64_word_hash_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:]) {
+fn x64_word_hash_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:], probe: bool = false) -> bool {
     if code.len < 22 || code[0].opcode != 0x03 || (code[0].u64_val as! i64) != -64 ||
        code[1].opcode != 0x20 || code[2].opcode != 0x20 || code[3].opcode != 0x4f ||
-       code[4].opcode != 0x0d || code[4].a != 1 { return; }
+       code[4].opcode != 0x0d || code[4].a != 1 { return false; }
     let i_loc = code[1].a;
     let lim_loc = code[2].a;
-    if i_loc == lim_loc { return; }
+    if i_loc == lim_loc { return false; }
     var p: i64 = 5;
     var base: u64 = 0;
     // base + (i << 3) or (i << 3) + base or (i << 3) with mem offset
@@ -685,15 +687,15 @@ fn x64_word_hash_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: c
             base = code[p].a as u64;
             p += 2;
         }
-    } else { return; }
-    if p >= code.len { return; }
+    } else { return false; }
+    if p >= code.len { return false; }
     let ld = code[p];
-    if (ld.opcode != 0x29 && ld.opcode != 0x2b) || ld.b != 0 { return; }
+    if (ld.opcode != 0x29 && ld.opcode != 0x2b) || ld.b != 0 { return false; }
     base += ld.u64_val;
-    if base > 0x7fffffff { return; }
+    if base > 0x7fffffff { return false; }
     p += 1;
     if ld.opcode == 0x2b {
-        if p >= code.len || code[p].opcode != 0xbd { return; } // i64.reinterpret_f64
+        if p >= code.len || code[p].opcode != 0xbd { return false; } // i64.reinterpret_f64
         p += 1;
     }
     var tmp_loc: i64 = -1;
@@ -701,7 +703,7 @@ fn x64_word_hash_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: c
         tmp_loc = code[p].a as i64;
         p += 1;
     }
-    if p + 12 > code.len { return; }
+    if p + 12 > code.len { return false; }
     var h_loc: u32 = 0;
     if tmp_loc >= 0 {
         if code[p].opcode == 0x20 && code[p+1].opcode == 0x20 && code[p+1].a == (tmp_loc as u32) {
@@ -710,9 +712,9 @@ fn x64_word_hash_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: c
         } else if code[p].opcode == 0x20 && code[p].a == (tmp_loc as u32) && code[p+1].opcode == 0x20 {
             h_loc = code[p+1].a;
             p += 2;
-        } else { return; }
+        } else { return false; }
     } else {
-        if code[p].opcode != 0x20 { return; }
+        if code[p].opcode != 0x20 { return false; }
         h_loc = code[p].a;
         p += 1;
     }
@@ -720,13 +722,14 @@ fn x64_word_hash_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: c
        code[p+2].opcode != 0x7e || code[p+3].opcode != 0x21 || code[p+3].a != h_loc ||
        code[p+4].opcode != 0x20 || code[p+4].a != i_loc || code[p+5].opcode != 0x41 || code[p+5].a != 1 ||
        code[p+6].opcode != 0x6a || code[p+7].opcode != 0x21 || code[p+7].a != i_loc ||
-       code[p+8].opcode != 0x0c || code[p+8].a != 0 || code[p+9].opcode != 0x0b { return; }
+       code[p+8].opcode != 0x0c || code[p+8].a != 0 || code[p+9].opcode != 0x0b { return false; }
     let prime = code[p+1].u64_val;
     if h_loc == i_loc || h_loc == lim_loc || (tmp_loc >= 0 && ((tmp_loc as u32) == i_loc || (tmp_loc as u32) == lim_loc || (tmp_loc as u32) == h_loc)) {
-        return;
+        return false;
     }
+    if probe { return true; }
     if !vs_is_scalar_local(offsets, i_loc) || !vs_is_scalar_local(offsets, lim_loc) ||
-       !vs_is_scalar_local(offsets, h_loc) || vs.min_mem0_bytes <= base { return; }
+       !vs_is_scalar_local(offsets, h_loc) || vs.min_mem0_bytes <= base { return false; }
     let cap = if vs.min_mem0_bytes > 0x7fffffff { 0x7fffffff as u64 } else { vs.min_mem0_bytes };
 
     let scalar = x64_new_label(a);
@@ -776,4 +779,5 @@ fn x64_word_hash_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: c
     x64_bind(a, scalar);
     vs_bound_kill(vs, i_loc);
     vs_bound_kill(vs, h_loc);
+    return true;
 }

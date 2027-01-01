@@ -30,7 +30,7 @@ python3 -B scripts/check_main_kernels.py --compiler build/installed-aot \
   --jobs 2 --cpu 0 --rounds 21 --report build/ecs-parallel.json
 ```
 
-Use `--jobs 1` for the serial comparison. Here `--cpu 0` pins only the execution driver, leaving the compiler free to use multiple cores. This variant adds 24 uncalled functions and a 128 KiB custom section to cross both parallel compilation thresholds. It runs the original ECS workload and checks the same hash. Use a real application to assess compilation cost. CI checks the two-worker variant separately from the six default kernels.
+Use `--jobs 1` for the serial comparison. Here `--cpu 0` pins only the execution driver, leaving the compiler free to use multiple cores. This variant adds 24 uncalled functions and a 128 KiB custom section to cross both parallel compilation thresholds. It runs the original ECS workload and checks the same hash. Use a real application to assess compilation cost. The other kernels have such a variant too, for example `matmul_f64_parallel`. CI checks the two-worker variants separately from the six default kernels.
 
 ### Independent escape-time loops on x64
 
