@@ -1258,13 +1258,19 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                 let x = s.values[v];
                 let wide = x.imm == 63;
                 let d = ssa_result_gpr(s, v, pos);
-                let q = ssa_loc(s, x.b, pos);
-                if ssa_is_gpr(q) { x64_rex(a, wide, 0, 0, q as! u8); a.code.append([0x0F, 0xBA]); x64_modrm_reg(a, 4, q as! u8); } // bt
-                else if ssa_is_memory(q) { x64_rex(a, wide, 0, 0, RSP); a.code.append([0x0F, 0xBA]); x64_modrm_disp(a, 4, RSP, ssa_offset(s, q)); }
-                else { s.failed = true; }
-                a.code.push(x.imm as! u8);
-                ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos)); // a mov, which leaves the flags alone
-                x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, if x.scale == 1 { 2 } else { 3 }, d); a.code.push(0); // adc or sbb
+                if x.scale == 2 {
+                    ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos));
+                    x64_alu_ri(a, wide, 0, d, 1); // add d, 1 (CF=1 iff wrapped to 0)
+                    x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, 2, d); a.code.push(0); // adc d, 0
+                } else {
+                    let q = ssa_loc(s, x.b, pos);
+                    if ssa_is_gpr(q) { x64_rex(a, wide, 0, 0, q as! u8); a.code.append([0x0F, 0xBA]); x64_modrm_reg(a, 4, q as! u8); } // bt
+                    else if ssa_is_memory(q) { x64_rex(a, wide, 0, 0, RSP); a.code.append([0x0F, 0xBA]); x64_modrm_disp(a, 4, RSP, ssa_offset(s, q)); }
+                    else { s.failed = true; }
+                    a.code.push(x.imm as! u8);
+                    ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos)); // a mov, which leaves the flags alone
+                    x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, if x.scale == 1 { 2 } else { 3 }, d); a.code.push(0); // adc or sbb
+                }
             }
             else if c.op == SO_SWAP {
                 let x = s.values[v];

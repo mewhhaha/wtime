@@ -4097,6 +4097,41 @@ def check_known_branches(aot: str, conf: str, tmp: Path, seeds: range = range(6)
         assert answers[0] == answers[1] == answers[2], (seed, answers)
 
 
+def check_inc_nonzero_adc(aot: str, conf: str, tmp: Path) -> None:
+    # (x + 1) + ((x + 1) == 0) in either operand order folds to add + adc and wraps 0xffffffff -> 1.
+    wasm = encode(conf, tmp, "inc-nonzero-adc", """(module
+        (memory 1)
+        (func $inc_a (param i32 i32) (result i32) (local i32 i32)
+          (loop $lp
+            (local.tee 2 (i32.add (local.get 0) (i32.const 1)))
+            (i32.eqz)
+            (local.get 2)
+            (i32.add)
+            (local.set 0)
+            (br_if $lp (i32.lt_u (local.tee 3 (i32.add (local.get 3) (i32.const 1))) (local.get 1))))
+          (local.get 0))
+        (func $inc_b (param i32 i32) (result i32) (local i32 i32)
+          (loop $lp
+            (local.tee 2 (i32.add (i32.const 1) (local.get 0)))
+            (local.get 2)
+            (i32.eqz)
+            (i32.add)
+            (local.set 0)
+            (br_if $lp (i32.lt_u (local.tee 3 (i32.add (local.get 3) (i32.const 1))) (local.get 1))))
+          (local.get 0))
+        (func (export "run") (param i32) (result i32)
+          (if (i32.eq (local.get 0) (i32.const 0)) (then (return (call $inc_a (i32.const 0) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 1)) (then (return (call $inc_a (i32.const -2) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 2)) (then (return (call $inc_a (i32.const -1) (i32.const 1)))))
+          (if (i32.eq (local.get 0) (i32.const 3)) (then (return (call $inc_b (i32.const -1) (i32.const 1)))))
+          (call $inc_b (local.get 0) (i32.const 1))))""")
+    so = tmp / "inc-nonzero-adc.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "-o", str(so)])
+    assert run_library(so, [0, 1, 2, 3, -1, -2, 41]) == [1, 4294967295, 1, 1, 1, 4294967295, 42]
+    dis = subprocess.check_output(["objdump", "-d", str(so)], text=True)
+    assert "\tadc " in dis or "\tadc\t" in dis, "expected add+adc for non-zero increment"
+
+
 def check_value_below_branch(aot: str, conf: str, tmp: Path) -> None:
     # The value 0 is below a constant that a jump, or a branch that is decided, leaves on the stack.
     jump = "(block (i32.const 1) (br 0))"
@@ -4252,6 +4287,7 @@ def main() -> int:
         check_library_boundaries(aot, conf, tmp)
         check_library_results(aot, conf, tmp)
         check_known_branches(aot, conf, tmp)
+        check_inc_nonzero_adc(aot, conf, tmp)
         check_value_below_branch(aot, conf, tmp)
         check_kept_float(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
