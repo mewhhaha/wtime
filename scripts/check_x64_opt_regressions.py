@@ -5156,6 +5156,32 @@ def check_flags_of_joined_conditions(aot: str, conf: str, tmp: Path) -> None:
         assert run_library(so, (1, 3, 17, 64, 500)) == [760000, 1520000, 14585436, 43506040, 304507208], tag
 
 
+def check_spill_into_operand(aot: str, conf: str, tmp: Path) -> None:
+    """An unsigned conversion needs scratch registers. A value that gives one up must not move to the XMM register that
+    the conversion still reads."""
+    words = [(k * 37 + 11) % 250 for k in range(64)]
+    data = "".join(f"\\{word:02x}\\00\\00\\00" for word in words)
+    for count in (10, 12, 14, 16):
+        names = " ".join(f"(local $v{k} i32)" for k in range(count))
+        starts = "".join(f"(local.set $v{k} (i32.add (i32.load offset={4 * k} (local.get $p)) (i32.const {k + 1})))"
+                         for k in range(count))
+        total, expected = "(local.get $r)", 33
+        for k in range(count):
+            total = f"(i32.add (i32.mul {total} (i32.const 31)) (local.get $v{k}))"
+            expected = expected * 31 + words[k] + k + 1
+        wasm = encode(conf, tmp, f"spill-operand-{count}", f"""(module (memory 1)
+            (data (i32.const 0) "{data}")
+            (data (i32.const 256) "\\00\\00\\c8\\42\\00\\00\\40\\40")
+            (func $f (param $p i32) (result i32) (local $r i32) {names} {starts}
+              (local.set $r (i32.trunc_sat_f32_u
+                (f32.div (f32.load offset=256 (local.get $p)) (f32.load offset=260 (local.get $p)))))
+              {total})
+            (func (export "run") (param i32) (result i32) (call $f (local.get 0))))""")
+        so = tmp / f"spill-operand-{count}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "-o", str(so)])
+        assert run_library(so, (0,)) == [expected & 0xFFFFFFFF], count
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -5186,6 +5212,7 @@ def main() -> int:
         check_stack_params(aot, conf, tmp)
         check_inline_wide_multivalue(aot, conf, tmp)
         check_flags_of_joined_conditions(aot, conf, tmp)
+        check_spill_into_operand(aot, conf, tmp)
         check_pure_worker_pool(aot, conf, tmp)
         check_pgo_fold_cmp_reuse_and_lea(aot, conf, tmp)
         check_symbolic_implication_and_u32_bounds(aot, conf, tmp)
