@@ -205,7 +205,9 @@ The exported ABI stays the same.
   with the last one nearest the return address.
 - Scalar results use RAX, RDX, RCX, RDI, R11, RSI and R10 in order. Additional
   results occupy eight-byte words in forward order immediately above the
-  stack arguments. A vector result must be the only result and uses XMM0.
+  stack arguments. Vector results use XMM0 and up in their order, and a scalar
+  result after them keeps the register of its place among all results. A
+  function with a vector result has at most seven results.
 - The caller reserves space for both groups of words. At callee entry, with
   `A` stack arguments, result eight goes at `RSP + 8 * (1 + A)`. For 64 scalar
   arguments and 64 scalar results, the caller reserves 59 + 57 words (928 bytes).

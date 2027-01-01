@@ -365,7 +365,10 @@ Copies of up to 64 bytes (128 with AVX) and fills with zero of up to 128 bytes h
 They only use XMM12 to XMM15, because programs that erase secrets rely on that.
 Loads [move to the branch](../src/aot/x64_ssa_sink.goose) that needs them, where another access shows that they cannot trap,
 and loads of the same fields from two places become loads from one address. The parts of [long sums](../src/aot/x64_ssa_sums.goose)
-are added in the order in which they are known, which shortens the chains that hash functions wait for. A choice between two numbers by a mask of only zeros or only ones
+are added in the order in which they are known, which shortens the chains that hash functions wait for. Goose
+passes the start and the length of an array in one vector. The [views pass](../src/aot/x64_ssa_views.goose) keeps
+the two as numbers, also through loops, and the [signature tests](../scripts/check_x64_signatures.py) compare random
+functions with many such parameters and results. A choice between two numbers by a mask of only zeros or only ones
 becomes a conditional move, never a branch, and a borrow between two parts of a long number goes through the carry flag. A [linear scan](../src/aot/x64_ssa_alloc.goose)
 then gives the values registers. It splits a value's lifetime around calls,
 and reloads it only where that is needed. A value that a loop rarely reads leaves

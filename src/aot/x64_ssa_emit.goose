@@ -8,6 +8,7 @@ import validate.subtype;
 import aot.x64_asm;
 import aot.x64_ssa;
 import aot.x64_ssa_sink;
+import aot.x64_ssa_views;
 import aot.x64_ssa_alloc;
 import aot.x64_library;
 import aot.x64_tables;
@@ -1362,7 +1363,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     let ty = m.subtypes[m.functions[body]];
     let b = m.bodies[body];
     if s.labels[f] < 0 || b.insns_len > SSA_MAX_INSNS { return false; }
-    s.values.clear(); s.wides.clear(); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
+    s.values.clear(); s.wides.clear(); s.wides.push(0); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
     s.kinds.clear();
     s.failed = false;
     s.state = 0;
@@ -1393,6 +1394,8 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     ssa_fill(s, m, ty.len1);
     if s.failed { return false; }
     ssa_mark(s);
+    ssa_views(s);
+    if s.failed { return false; }
     ssa_sink(s);
     ssa_order_sums(s);
     ssa_find_tails(s, m);
@@ -1845,8 +1848,11 @@ fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: 
     // Results take the place of the arguments, below the return address.
     x64_movsd_rm(a, 15, RSP, 0);
     x64_lea_disp(a, RSP, RSP, ((width - results) * 8) as! i32);
-    if ty.len2 == 1 && results == 2 { x64_movdqu_mr(a, RSP, 8, 0); }
-    else { for k in 0..ty.len2 { x64_mov_mr(a, true, RSP, ((ty.len2 - 1 - k) * 8 + 8) as! i32, SSA_RESULTS[k]); } }
+    for k in 0..ty.len2 {
+        let place = ssa_result_place(m, ty, k, 0);
+        let to = ((results - ssa_width(m, ty.start2, k + 1)) * 8 + 8) as! i32;
+        if place >= LOC_XMM { x64_movdqu_mr(a, RSP, to, (place - LOC_XMM) as! u8); } else { x64_mov_mr(a, true, RSP, to, place as! u8); }
+    }
     x64_movsd_mr(a, RSP, 0, 15);
     x64_ret(a);
 }
@@ -1911,26 +1917,27 @@ fn ssa_register_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, 
         pushed += 8;
     }
     x64_call(a, stack);
-    if ty.len2 == 1 && m.val_types[ty.start2].kind == wtype::ValKind.V128 {
-        x64_movdqu_rm(a, 0, RSP, 0);
-        x64_add_ri(a, true, RSP, 16);
-    } else {
-        var k = ty.len2 - 1;
-        // Below the result on top are the others, the saved registers, the return address and the arguments.
-        while k >= SSA_RESULTS.len {
-            x64_pop(a, RAX);
-            if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, RAX, RAX); }
-            x64_mov_mr(a, true, RSP, ((k + lost.len + 1 + extra + k - SSA_RESULTS.len) * 8) as! i32, RAX);
-            k -= 1;
+    var k = ty.len2 - 1;
+    // Below the result on top are the others, the saved registers, the return address and the arguments.
+    while k >= SSA_RESULTS.len {
+        x64_pop(a, RAX);
+        if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, RAX, RAX); }
+        x64_mov_mr(a, true, RSP, ((k + lost.len + 1 + extra + k - SSA_RESULTS.len) * 8) as! i32, RAX);
+        k -= 1;
+    }
+    while k >= 0 {
+        let place = ssa_result_place(m, ty, k, 0);
+        if place >= LOC_XMM {
+            x64_movdqu_rm(a, (place - LOC_XMM) as! u8, RSP, 0);
+            x64_add_ri(a, true, RSP, 16);
+        } else {
+            x64_pop(a, place as! u8);
+            if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, place as! u8, place as! u8); }
         }
-        while k >= 0 {
-            x64_pop(a, SSA_RESULTS[k]);
-            if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, SSA_RESULTS[k], SSA_RESULTS[k]); }
-            k -= 1;
-        }
+        k -= 1;
     }
     a.last_push_end = -1;
-    var k = lost.len - 1;
+    k = lost.len - 1;
     while k >= 0 { x64_pop(a, lost[k]); k -= 1; }
     x64_ret(a);
 }

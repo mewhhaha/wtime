@@ -188,8 +188,7 @@ fn ssa_lower_simd(s: Ssa&, b: i64, v: i64, isa: i32) {
         let load = s.values[x.a];
         let off = (x.imm as i64) * (if sub == 29 { 8 } else { 4 });
         let disp = (load.b as i64) + off;
-        let ok = if (load.b as i64) < -(SSA_FAR_ZERO / 2) { disp < -(SSA_FAR_ZERO / 2) } else { ssa_fits(disp) && (s.far == 0 || disp < 0x7FFF0000) };
-        if ok && ssa_absorb(s, b, x.a) {
+        if ssa_reaches_on(s, load.b, off) && ssa_absorb(s, b, x.a) {
             let new_op: u16 = if sub == 29 { 0x29 } else { 0x28 };
             s.values[v].op = new_op;
             s.values[v].a = load.a;
