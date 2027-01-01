@@ -558,17 +558,24 @@ fn fold_restore_needed(m: const wdec::Module&, bi: i64) -> bool {
     frames.push(FoldFrame { results: fty.len2, label: fty.len2 });
     var h: i64 = 0;
     var dead = false;
+    var skipped: i64 = 0;
     for ip in start..end {
         if frames.len == 0 { return true; }
         let ins = m.insns[ip];
         let op = ins.opcode;
-        if dead && op != 0x0B && op != 0x05 && op != 0x00 { return true; }
-        if op == 0x02 || op == 0x03 || op == 0x04 {
+        let opens = op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F;
+        if dead && (skipped > 0 || op != 0x0B && op != 0x05) {
+            // Code out of reach has no part in this, with its own blocks.
+            if opens { skipped += 1; } else if op == 0x0B { skipped -= 1; }
+            continue;
+        }
+        if opens {
             if op == 0x04 { h -= 1; }
             var p: i64 = 0;
             var r: i64 = 0;
-            if ins.imm_kind == wdec::IMM_BLOCK_TYPE { r = 1; }
-            else if ins.imm_kind != wdec::IMM_BLOCK { return true; }
+            // A caught exception always sets the stack height itself.
+            if ins.imm_kind == wdec::IMM_BLOCK_TYPE || op == 0x1F && ins.aux == 1 { r = 1; }
+            else if ins.imm_kind != wdec::IMM_BLOCK && op != 0x1F { return true; }
             else {
                 let bt = ins.u64_val as! i64;
                 if bt >= 0 {
@@ -586,7 +593,8 @@ fn fold_restore_needed(m: const wdec::Module&, bi: i64) -> bool {
             dead = false;
             if op == 0x05 { h = f.base + f.params; }
             else { let _ = frames.pop(); h = f.base + f.results; }
-        } else if op == 0x00 || op == 0x0F {
+        } else if op == 0x00 || op == 0x08 || op == 0x0A || op == 0x0F || op == 0x12 || op == 0x13 {
+            // A throw or a tail call leaves the frame, as a return does.
             dead = true;
         } else if op == 0x0C || op == 0x0D {
             if op == 0x0D { h -= 1; }
