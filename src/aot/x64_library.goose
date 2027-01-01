@@ -697,7 +697,7 @@ fn xl_new(a: X64Asm&, init: i64, manifest: i64, length: i64) {
     x64_mov_mr(a,true,R15,XL_USER,R12);
     x64_mov_mr(a,true,R15,XL_CALLBACK,R13);
     x64_mov_mr(a,true,R15,XL_LIMIT,R14);
-    x64_lea_disp(a,RAX,R15,XL_STACK_BASE + (if a.implicit_guards { 131072 } else { 0 }));
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE + (if a.free_r13_r14 || a.implicit_guards { 131072 } else { 0 }));
     x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
     x64_map_counts(a);
     xl_switch(a,false);
@@ -1268,7 +1268,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_mr(a,true,R15,XL_HOST_SP,RAX);
     x64_mov_rm(a,true,RAX,R15,0);
     x64_mov_mr(a,true,R15,8,RAX);
-    x64_lea_disp(a,RAX,R15,XL_STACK_BASE + (if a.implicit_guards { 131072 } else { 0 }));
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE + (if a.free_r13_r14 || a.implicit_guards { 131072 } else { 0 }));
     x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
     x64_mov_rr(a,false,R9,R14);
     xl_switch(a,false);

@@ -6,6 +6,10 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- x64 libraries from modules of 64 KiB and more use the optimizing compiler for
+  the functions that are likely to run most, with and without `--guard-pages`.
+  A game of 4 MB runs about 1.5 times as fast. Large libraries take 1.3 to 2
+  times as long to compile. `--baseline` still compiles them fastest.
 - The optimizing compiler for x64 makes shorter code: parameters that arrive on
   the stack stay in registers through loops, more functions return early without
   a stack frame, conditions that an earlier branch has decided are left out, and
