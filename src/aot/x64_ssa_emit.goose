@@ -916,6 +916,7 @@ fn ssa_target(s: const Ssa&, b: i64) -> i64 {
 fn ssa_label(s: const Ssa&, b: i64, trap: i64) -> i64 {
     let x = ssa_target(s, b);
     if x < 0 { return trap; }
+    if s.bare && s.blocks[x].bare_ret >= 0 { return s.blocks[x].bare_ret; }
     return if s.bare && s.blocks[x].entry >= 0 { s.blocks[x].entry } else { s.blocks[x].label };
 }
 
@@ -941,7 +942,7 @@ inline fn ssa_in_frame(s: const Ssa&, l: i64) -> bool { return l >= LOC_SLOT || 
 // Finds the blocks that need no frame because no block on the way to them, nor they themselves, writes a register
 // that the function preserves, writes a slot or calls. Only useful when the function can return from one of them.
 fn ssa_find_bare(s: Ssa&, layout: const i64[:]) {
-    for b in s.ra_layout { s.blocks[b].bare = false; s.blocks[b].entry = -1; }
+    for b in s.ra_layout { s.blocks[b].bare = false; s.blocks[b].entry = -1; s.blocks[b].bare_ret = -1; }
     if s.ra_used & s.pres == 0 && !s.ra_checked && s.ra_out_bytes == 0 && s.ra_frame == 0 || ssa_rest(s.results) > 0 { return; }
     s.marks.clear();
     s.marks.resize(s.blocks.len, 0);
@@ -971,6 +972,9 @@ fn ssa_find_bare(s: Ssa&, layout: const i64[:]) {
         let b = ssa_block_at(s, x.pos);
         if ssa_in_frame(s, x.to) && s.marks[b] == 0 { s.marks[b] = 1; s.work.push(b); }
     }
+    var own_need: bool[>..] = [];
+    own_need.resize(s.blocks.len, false);
+    for b in s.ra_layout { if s.marks[b] != 0 { own_need[b] = true; } }
     while s.work.len > 0 {
         let b = s.work[s.work.len - 1];
         s.work.pop();
@@ -979,20 +983,77 @@ fn ssa_find_bare(s: Ssa&, layout: const i64[:]) {
             if s.marks[t] == 0 { s.marks[t] = 1; s.work.push(t); }
         }
     }
+    // Clean shared SO_RET blocks: need no frame of their own and read no preserved/frame state,
+    // so bare predecessors can return through a dedicated bare_ret copy instead of poisoning the whole fast path.
+    var clean_ret: bool[>..] = [];
+    clean_ret.resize(s.blocks.len, false);
+    var bad_ret: bool[>..] = [];
+    bad_ret.resize(s.blocks.len, false);
+    for x in s.ra_edges {
+        if (x.pos & 1) == 0 { bad_ret[x.pos >> 1] = true; }
+        else if s.marks[x.pos >> 1] == 0 && (ssa_in_frame(s, x.from) || ssa_in_frame(s, x.to)) {
+            let tt = ssa_target(s, s.blocks[x.pos >> 1].s0);
+            if tt >= 0 { bad_ret[tt] = true; }
+        }
+    }
+    for x in s.ra_moves {
+        if ssa_in_frame(s, x.from) || ssa_in_frame(s, x.to) { bad_ret[ssa_block_at(s, x.pos)] = true; }
+    }
+    for b in layout {
+        if s.marks[b] != 1 || own_need[b] || bad_ret[b] { continue; }
+        let blk = s.blocks[b];
+        if blk.term != SO_RET || blk.phis >= 0 || blk.tail >= 0 || (blk.to - blk.from) / 4 > 16 { continue; }
+        var ok = true;
+        for i in blk.from / 4..blk.to / 4 {
+            let c = s.ra_code[i];
+            if c.op == 0 { continue; }
+            for u in c.uses..c.uses + c.uses_len {
+                let x = s.ra_uses[u];
+                let loc = ssa_loc(s, x.value, i * 4 + (if x.late { 2 } else { 0 }));
+                if ssa_in_frame(s, loc) && !(loc >= LOC_SLOT && ssa_on_stack(s, x.value)) { ok = false; break; }
+            }
+            if !ok { break; }
+        }
+        if ok { clean_ret[b] = true; }
+    }
     // Each block that needs the frame gets one more entry for jumps from blocks without it.
     var returns = false;
+    var bare_rets: i64[>..] = [];
+    let bare_min = max(0.002, s.blocks[0].freq * 0.05);
     for b in layout {
         if s.marks[b] != 0 { continue; }
         if s.blocks[b].term == SO_RET && !ssa_rare(s, b) { returns = true; }
-        if s.blocks[b].term == SO_JUMP { continue; }
+        if s.blocks[b].term == SO_JUMP {
+            let raw_t = s.blocks[b].s0;
+            let t = ssa_target(s, raw_t);
+            if t >= 0 && clean_ret[t] {
+                if s.marks[t] == 1 { s.marks[t] = 3; bare_rets.push(t); }
+                let ef = if raw_t != t { s.blocks[raw_t].freq } else { s.blocks[b].freq };
+                if !s.blocks[b].cold && ef >= bare_min { returns = true; }
+            }
+            continue;
+        }
         for k in 0..ssa_succ_count(s, b) {
-            let t = ssa_target(s, ssa_succ(s, b, k));
-            if t >= 0 && s.marks[t] == 1 { s.marks[t] = 2; s.work.push(t); }
+            let raw_t = ssa_succ(s, b, k);
+            let t = ssa_target(s, raw_t);
+            if t >= 0 && clean_ret[t] {
+                if s.marks[t] == 1 { s.marks[t] = 3; bare_rets.push(t); }
+                var ef = if raw_t != t { s.blocks[raw_t].freq } else { s.blocks[b].freq };
+                if raw_t == t && s.blocks[b].term == SO_BRANCH {
+                    let other = ssa_succ(s, b, 1 - k);
+                    if other >= 0 && other != t { ef = max(0.0, s.blocks[b].freq - s.blocks[other].freq); }
+                }
+                if !s.blocks[b].cold && ef >= bare_min { returns = true; }
+            } else if t >= 0 && s.marks[t] == 1 {
+                s.marks[t] = 2;
+                s.work.push(t);
+            }
         }
     }
-    if returns && s.work.len <= SSA_MAX_ENTRIES {
+    if returns && s.work.len + bare_rets.len <= SSA_MAX_ENTRIES {
         for b in s.ra_layout { s.blocks[b].bare = s.marks[b] == 0; }
         for b in s.work { s.blocks[b].entry = 0; }
+        for b in bare_rets { s.blocks[b].bare_ret = 0; }
     }
 }
 
@@ -1008,6 +1069,277 @@ fn ssa_keep(s: Ssa&, a: X64Asm&, v: i64, pos: i64, fwd_slot: i32[16]&, fwd_zero:
     let l = ssa_loc(s, v, pos);
     if ssa_is_memory(l) { return; }
     ssa_move_fwd(s, a, SsaMove { from: l, to: LOC_SLOT + v, value: v, result: v, .. }, fwd_slot, fwd_zero);
+}
+
+fn ssa_emit_ops(
+    s: Ssa&,
+    a: X64Asm&,
+    m: const wdec::Module&,
+    b: i64,
+    follow: i64,
+    edges: const i64[:],
+    inner: const i64[:],
+    traps: X64Traps,
+    func_lbls: const i64[:],
+    stubs: ColdStubPool&,
+    tbl_lbls: i64[>..]&,
+    tbl_starts: i64[>..]&,
+    tbl_lens: i64[>..]&,
+    tbl_targets: i64[>..]&,
+    fwd_slot: i32[16]&,
+    fwd_zero: bool[16]&,
+) -> i64 {
+    let here = s.blocks[b];
+    var next_move = ssa_lower_bound(inner, here.from << 24);
+    let first_move = next_move;
+    for i in here.from / 4..here.to / 4 {
+        let c = s.ra_code[i];
+        let pos = i * 4;
+        while next_move < inner.len && inner[next_move] >> 24 < pos { next_move += 1; s.failed = true; }
+        while next_move < inner.len && inner[next_move] >> 24 == pos { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
+        if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos); }
+        if c.op == 0 { continue; }
+        // Operands that have to be in certain places, with the moves out of registers that get lost.
+        if c.op == SO_RET || c.op == SO_CALL || c.clobber != 0 || c.xmm != 0 {
+            while next_move < inner.len && inner[next_move] >> 24 == pos + 1 { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
+            var pinned: u32 = 0;
+            for u in c.uses..c.uses + c.uses_len {
+                let x = s.ra_uses[u];
+                let from = ssa_loc(s, x.value, pos);
+                if x.fixed < 0 {
+                    if ssa_is_gpr(from) { pinned |= (1 as u32) << (from as! u32); }
+                    continue;
+                }
+                let to = x.fixed;
+                s.ra_batch.push(SsaMove { pos: -1, from: from, to: to, value: x.value, result: x.value, .. });
+            }
+            let clob_free = if c.op == SO_RET { s.vol | s.pres } else if c.op == SO_CALL { c.clobber } else { 0 };
+            if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos, clob_free, pinned); }
+        }
+        let v = c.value;
+        if c.op == SO_ENTRY {}
+        else if c.op == SO_JUMP {
+            if s.bare {
+                let t = ssa_target(s, here.s0);
+                if t >= 0 && !s.blocks[t].bare && s.blocks[t].bare_ret < 0 { ssa_enter(s, a); s.bare = false; ssa_fwd_clear(fwd_slot); }
+            }
+            ssa_edge_moves(s, a, edges, b * 2 + 1, fwd_slot, fwd_zero);
+            if ssa_label(s, here.s0, traps.unreachable) != ssa_follow(s, follow, traps.unreachable) { x64_jmp(a, ssa_label(s, here.s0, traps.unreachable)); }
+        }
+        else if c.op == SO_CAS {
+            let x = s.values[v];
+            let idx = ssa_index(s, x.a, pos + 1);
+            let q = ssa_index(s, x.c, pos + 1) as! u8;
+            ssa_mem(s, a, false, 0xF0, true, 0xB1, q, idx, x.scale, x.imm as! i64);
+        }
+        else if c.op == SO_CALL && s.values[v].scale == 1 {
+            // The entries of a table come after the lengths of all tables.
+            let call = s.values[v];
+            if m.tables[call.c].ty.index_type == wtype::IndexType.I32 { x64_mov_rr(a, false, SSA_CALLEE, SSA_CALLEE); }
+            x64_mov_rm(a, true, R10, R15, TABLE_BASE);
+            x64_alu_rm(a, true, 0x3B, SSA_CALLEE, R10, call.c * 8);
+            x64_jcc(a, CC_AE, traps.table_bounds);
+            x64_rex(a, true, SSA_CALLEE, SSA_CALLEE, R10);
+            a.code.push(0x8B);
+            x64_modrm_sib_disp(a, SSA_CALLEE, R10, SSA_CALLEE, table_offset(m, call.c as i64) as! i32, 3);
+            let ty = call.imm as! i64;
+            if s.dispatch.len == 0 { s.dispatch.resize(m.subtypes.len, -1); }
+            if s.dispatch[ty] < 0 { s.dispatch[ty] = x64_new_label(a); }
+            x64_call(a, s.dispatch[ty]);
+        }
+        else if c.op == SO_CALL {
+            let f = s.values[v].imm as i64;
+            if s.labels[f] >= 0 { x64_call(a, s.labels[f]); }
+            else {
+                x64_call(a, func_lbls[f]);
+                let ty = m.subtypes[wdec_func_type(m, f as! u32)];
+                let delta = (ssa_width(m, ty.start1, ty.len1) - ssa_width(m, ty.start2, ty.len2)) * 8;
+                if delta != 0 { x64_lea_disp(a, RSP, RSP, (0 - delta) as! i32); }
+            }
+        } else if c.op == SO_RET {
+            ssa_leave(s, a);
+            if c.tail >= 0 { x64_jmp(a, s.labels[c.tail]); } else { x64_ret(a); }
+        }
+        else if c.op == SO_TRAP { x64_jmp(a, traps.unreachable); }
+        else if c.op == SO_BRANCH {
+            let yes = ssa_label(s, here.s0, traps.unreachable);
+            let no = ssa_label(s, here.s1, traps.unreachable);
+            let next = ssa_follow(s, follow, traps.unreachable);
+            var last = here.cond;
+            if s.values[last].op == SO_CONST {
+                // Known only after the graph was made.
+                let t = if s.values[last].imm as! u32 != 0 { yes } else { no };
+                if t != next { x64_jmp(a, t); }
+                continue;
+            }
+            while s.values[last].folded && s.values[last].scale == 1 && (s.values[last].op == 0x71 || s.values[last].op == 0x72) {
+                ssa_emit_joined(s, a, s.values[last].a, pos, s.values[last].op == 0x72, yes, no);
+                last = s.values[last].b;
+            }
+            let cc = ssa_condition(s, a, last, pos);
+            if cc == 0xFE {
+                x64_jcc(a, CC_P, no);
+                x64_jcc(a, CC_NE, no);
+                if yes != next { x64_jmp(a, yes); }
+            } else if cc == 0xFD {
+                x64_jcc(a, CC_P, yes);
+                x64_jcc(a, CC_NE, yes);
+                if no != next { x64_jmp(a, no); }
+            } else if yes == next { if no != next { ssa_jcc(a, cc ^ 1, no); } }
+            else if no != next && s.blocks[here.s1].freq > s.blocks[here.s0].freq {
+                ssa_jcc(a, cc ^ 1, no);
+                x64_jmp(a, yes);
+            } else {
+                ssa_jcc(a, cc, yes);
+                if no != next { x64_jmp(a, no); }
+            }
+        } else if c.op == SO_TABLE {
+            var targets: i64[>..] = [];
+            for k in 0..here.table_len { targets.push(ssa_label(s, s.table_pool[here.table + k], traps.unreachable)); }
+            let n = targets.len - 1;
+            let def_lbl = targets[n];
+            var sparse = false;
+            if n >= 128 {
+                var runs: i64 = 1;
+                var exceptions: i64 = 0;
+                for k in 0..n {
+                    if k > 0 && targets[k] != targets[k - 1] { runs += 1; }
+                    if targets[k] != def_lbl { exceptions += 1; }
+                    if min(runs, exceptions) > 16 { break; }
+                }
+                sparse = min(runs, exceptions) <= 16;
+            }
+            if sparse {
+                x64_emit_br_table_pic(a, targets[..n], def_lbl, false, false, false, s.values[here.cond].zero);
+            } else {
+                let tbl_lbl = x64_new_label(a);
+                if !here.table_checked {
+                    x64_cmp_ri(a, false, RAX, n as! i32);
+                    x64_jcc(a, CC_AE, def_lbl);
+                }
+                if !s.values[here.cond].zero && !here.table_zero { x64_mov_rr(a, false, RAX, RAX); }
+                x64_lea_rip(a, RCX, 0, tbl_lbl);
+                // lea rcx, [rcx + rax*4]; movsxd rdx, dword [rcx]; add rcx, rdx; jmp rcx
+                a.code.append([0x48, 0x8D, 0x0C, 0x81, 0x48, 0x63, 0x11]);
+                x64_add_rr(a, true, RCX, RDX);
+                a.code.append([0xFF, 0xE1]);
+                tbl_lbls.push(tbl_lbl);
+                tbl_starts.push(tbl_targets.len);
+                tbl_lens.push(n);
+                for k in 0..n { tbl_targets.push(targets[k]); }
+            }
+        } else if c.op == SO_MOVI {
+            let to = ssa_loc(s, v, pos + 2);
+            if to > -10 { ssa_put_const(s, a, s.values[v].a, to); }
+        }
+        else if c.op == SO_LEA {
+            let x = s.values[v];
+            var p = ssa_index(s, x.a, pos);
+            var q = ssa_index(s, x.b, pos);
+            let d = ssa_result_gpr(s, v, pos);
+            if x.scale == 0 && x.imm == 0 && p == d as i64 { x64_add_rr(a, x.c == 0, d, q as! u8); }
+            else {
+                // RBP and R13 as the base need an extra byte.
+                if x.scale == 0 && x.imm == 0 && p & 7 == 5 { let t = p; p = q; q = t; }
+                ssa_lea(a, x.c == 0, d, p as! u8, q as! u8, x.scale, x.imm as! i32);
+            }
+        } else if c.op == SO_CHECK {
+            let l = ssa_loc(s, s.values[v].a, pos);
+            if a.free_r13_r14 || a.free_r13 {
+                if ssa_is_gpr(l) { x64_alu_rm(a, true, 0x3B, l as! u8, R15, a.mem0_len_slot); }
+                else { s.failed = true; }
+            } else {
+                if ssa_is_gpr(l) { x64_cmp_rr(a, true, l as! u8, R13); }
+                else if ssa_is_memory(l) { x64_alu_rm(a, true, 0x39, R13, RSP, ssa_offset(s, l)); }
+                else { s.failed = true; }
+            }
+            x64_jcc(a, CC_AE, traps.bounds);
+        } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
+        else if c.op == SO_CLEAR { ssa_emit_clear(s, a, v, pos); }
+        else if ssa_loads(c.op) { ssa_emit_load(s, a, v, pos); }
+        else if ssa_stores(c.op) { ssa_emit_store(s, a, v, pos); }
+        else if ssa_lane_loads(c.op) { ssa_emit_lane_load(s, a, v, pos); }
+        else if c.op == SO_BORROW {
+            let x = s.values[v];
+            let wide = x.imm == 63;
+            let d = ssa_result_gpr(s, v, pos);
+            let q = ssa_loc(s, x.b, pos);
+            if ssa_is_gpr(q) { x64_rex(a, wide, 0, 0, q as! u8); a.code.append([0x0F, 0xBA]); x64_modrm_reg(a, 4, q as! u8); } // bt
+            else if ssa_is_memory(q) { x64_rex(a, wide, 0, 0, RSP); a.code.append([0x0F, 0xBA]); x64_modrm_disp(a, 4, RSP, ssa_offset(s, q)); }
+            else { s.failed = true; }
+            a.code.push(x.imm as! u8);
+            ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos)); // a mov, which leaves the flags alone
+            x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, if x.scale == 1 { 2 } else { 3 }, d); a.code.push(0); // adc or sbb
+        }
+        else if c.op == SO_SWAP {
+            let x = s.values[v];
+            let d = ssa_result_gpr(s, v, pos);
+            if s.values[x.a].folded {
+                let l = s.values[x.a];
+                ssa_mem(s, a, !x.zero, 0, true, 0x38, d, ssa_index(s, l.a, pos), l.scale, l.b, 0xF0); // movbe
+            } else {
+                ssa_to_reg(s, a, !x.zero, d, ssa_loc(s, x.a, pos));
+                x64_rex(a, !x.zero, 0, 0, d); a.code.push(0x0F); a.code.push(0xC8 + (d & 7)); // bswap
+            }
+        } else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
+        else if c.op == SO_RECORD {
+            let r = ssa_result_gpr(s, v, pos);
+            let x = s.values[v];
+            let start = (x.imm >> 32) as! i64;
+            x64_mov_rodata_addr(a, r, ssa_table(a, s.tables[start..start + (x.imm & 0xFFFFFFFF) as! i64]));
+            x64_alu_rr(a, true, 0x29, r, R12);
+            if x.c != 0 { x64_alu_ri(a, true, 5, r, x.c); }
+        }
+        else if c.op == 0x3F { x64_mov_rm(a, true, ssa_result_gpr(s, v, pos), R15, 0); }
+        else if c.op == 0x40 { stubs.mem_grow_used = true; x64_call(a, stubs.mem_grow_lbl); x64_mov_rr(a, s.memory64, RAX, RAX); }
+        else if c.op == 0x23 {
+            let base, disp = x64_global_address(a, s.values[v].imm as! i32);
+            if s.values[v].ty == ST_INT { x64_mov_rm(a, !s.values[v].zero, ssa_result_gpr(s, v, pos), base, disp); }
+            else { x64_movsd_rm(a, ssa_result_xmm(s, v, pos), base, disp); }
+        } else if c.op == 0x24 {
+            let x = s.values[v];
+            let base, disp = x64_global_address(a, x.imm as! i32);
+            if s.values[x.a].op == SO_CONST { x64_mov_mi32(a, true, base, disp, s.values[x.a].imm as! i32); }
+            else if s.values[x.a].ty == ST_INT { x64_mov_mr(a, true, base, disp, ssa_index(s, x.a, pos) as! u8); }
+            else { x64_movsd_mr(a, base, disp, ssa_xmm(s, x.a, pos)); }
+        } else if c.op == 0xFC0A { stubs.memcpy_used = true; x64_call(a, stubs.memcpy_lbl); }
+        else if c.op == 0xFC0B { stubs.memset_used = true; x64_call(a, stubs.memset_lbl); }
+        else if ssa_compares(c.op) {
+            let cc = ssa_flags(s, a, v, pos);
+            let d = ssa_result_gpr(s, v, pos);
+            if cc == 0xFE || cc == 0xFD {
+                let done = x64_new_label(a);
+                x64_mov_ri32(a, d, if cc == 0xFE { 0 } else { 1 });
+                x64_jcc(a, CC_P, done);
+                x64_setcc(a, if cc == 0xFE { CC_E } else { CC_NE }, d);
+                x64_bind(a, done);
+            } else {
+                x64_setcc(a, cc, d);
+                if !s.values[v].rough {
+                    x64_movzx_r8(a, d, d);
+                    ssa_zero_known(a, false, d, cc, false);
+                }
+            }
+        } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
+        else if c.op >= 0xFD00 { ssa_emit_simd(s, a, v, pos); }
+        else if !ssa_emit_float(s, a, v, pos, traps) { ssa_emit_other(s, a, v, pos); }
+        if c.op != SO_ENTRY && c.op != SO_JUMP && c.op != SO_BRANCH { ssa_fwd_clear(fwd_slot); }
+        // Results that arrive in certain places.
+        if c.defs_len > 0 {
+            for d in c.defs..c.defs + c.defs_len {
+                let x = s.ra_defs[d];
+                if x.fixed == -1 { continue; }
+                s.ra_batch.push(SsaMove { pos: -1, from: x.fixed, to: ssa_loc(s, x.value, pos + 2), value: x.value, result: x.value, .. });
+            }
+            if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos + 2); }
+            for d in c.defs..c.defs + c.defs_len {
+                let x = s.ra_defs[d];
+                if c.op == SO_ENTRY && x.fixed == -1 { continue; }
+                ssa_keep(s, a, x.value, pos + 2, fwd_slot, fwd_zero);
+            }
+        }
+    }
+    return next_move - first_move;
 }
 
 fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64Traps, func_lbls: const i64[:], stubs: ColdStubPool&) {
@@ -1074,7 +1406,7 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     if !s.blocks[b].bare { continue; }
                     for k in 0..ssa_succ_count(s, b) {
                         let t = ssa_target(s, ssa_succ(s, b, k));
-                        if t >= 0 && !s.blocks[t].bare {
+                        if t >= 0 && !s.blocks[t].bare && s.blocks[t].bare_ret < 0 {
                             if ssa_loc(s, v, s.blocks[b].to - 1) != r { ok = false; break; }
                         }
                     }
@@ -1089,15 +1421,18 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         }
     }
     ssa_chain(s, layout);
-    for b in layout { if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); } }
+    for b in layout {
+        if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); }
+        if s.blocks[b].bare_ret >= 0 { s.blocks[b].bare_ret = x64_new_label(a); }
+    }
     if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
     s.bare = false;
     var apart: i64[>..] = []; // blocks whose entry does not stand before them
+    var bare_apart: i64[>..] = []; // clean SO_RET blocks whose bare_ret does not stand before them
     var tbl_lbls: i64[>..] = [];
     var tbl_starts: i64[>..] = [];
     var tbl_lens: i64[>..] = [];
     var tbl_targets: i64[>..] = [];
-    var next_move: i64 = 0;    // in the block
     var moved: i64 = 0;        // in all of them
     var fwd_slot: i32[16] = [-1; 16];
     var fwd_zero: bool[16] = [false; 16];
@@ -1106,9 +1441,16 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         let follow = if bi + 1 < layout.len { layout[bi + 1] } else { -1 };
         if s.bare && here.entry >= 0 { x64_bind(a, here.entry); ssa_enter(s, a); }
         else if here.entry >= 0 { apart.push(b); }
-        let fall = bi > 0 && here.preds == 1 && s.pred_pool[here.pred] == layout[bi - 1] && here.entry < 0
+        if s.bare && here.bare_ret >= 0 {
+            x64_bind(a, here.bare_ret);
+            ssa_fwd_clear(fwd_slot);
+            a.last_push_end = -1;
+            if x64_count_path.len > 0 && here.first >= 0 { x64_count_block(a, s.ranges[here.first].from); }
+            let _ = ssa_emit_ops(s, a, m, b, -1, edges, inner, traps, func_lbls, stubs, tbl_lbls, tbl_starts, tbl_lens, tbl_targets, fwd_slot, fwd_zero);
+        } else if here.bare_ret >= 0 { bare_apart.push(b); }
+        let fall = bi > 0 && here.preds == 1 && s.pred_pool[here.pred] == layout[bi - 1] && here.entry < 0 && here.bare_ret < 0
             && here.bare == s.blocks[layout[bi - 1]].bare && s.blocks[layout[bi - 1]].term == SO_BRANCH && x64_count_path.len == 0;
-        let fwd_fall = fall || (bi > 0 && here.preds == 1 && s.pred_pool[here.pred] == layout[bi - 1] && here.entry < 0
+        let fwd_fall = fall || (bi > 0 && here.preds == 1 && s.pred_pool[here.pred] == layout[bi - 1] && here.entry < 0 && here.bare_ret < 0
             && here.bare == s.blocks[layout[bi - 1]].bare && s.blocks[layout[bi - 1]].term == SO_JUMP && x64_count_path.len == 0);
         let prev_lbl = a.last_label_end;
         s.bare = here.bare;
@@ -1123,262 +1465,21 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             if s.values[phi].live && s.values[phi].same < 0 { ssa_keep(s, a, phi, here.from, fwd_slot, fwd_zero); }
             phi = s.values[phi].next;
         }
-        next_move = ssa_lower_bound(inner, here.from << 24);
-        let first_move = next_move;
-        for i in here.from / 4..here.to / 4 {
-            let c = s.ra_code[i];
-            let pos = i * 4;
-            while next_move < inner.len && inner[next_move] >> 24 < pos { next_move += 1; s.failed = true; }
-            while next_move < inner.len && inner[next_move] >> 24 == pos { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
-            if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos); }
-            if c.op == 0 { continue; }
-            // Operands that have to be in certain places, with the moves out of registers that get lost.
-            if c.op == SO_RET || c.op == SO_CALL || c.clobber != 0 || c.xmm != 0 {
-                while next_move < inner.len && inner[next_move] >> 24 == pos + 1 { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
-                var pinned: u32 = 0;
-                for u in c.uses..c.uses + c.uses_len {
-                    let x = s.ra_uses[u];
-                    let from = ssa_loc(s, x.value, pos);
-                    if x.fixed < 0 {
-                        if ssa_is_gpr(from) { pinned |= (1 as u32) << (from as! u32); }
-                        continue;
-                    }
-                    let to = x.fixed;
-                    s.ra_batch.push(SsaMove { pos: -1, from: from, to: to, value: x.value, result: x.value, .. });
-                }
-                let clob_free = if c.op == SO_RET { s.vol | s.pres } else if c.op == SO_CALL { c.clobber } else { 0 };
-                if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos, clob_free, pinned); }
-            }
-            let v = c.value;
-            if c.op == SO_ENTRY {}
-            else if c.op == SO_JUMP {
-                if s.bare {
-                    let t = ssa_target(s, here.s0);
-                    if t >= 0 && !s.blocks[t].bare { ssa_enter(s, a); s.bare = false; ssa_fwd_clear(fwd_slot); }
-                }
-                ssa_edge_moves(s, a, edges, b * 2 + 1, fwd_slot, fwd_zero);
-                if ssa_label(s, here.s0, traps.unreachable) != ssa_follow(s, follow, traps.unreachable) { x64_jmp(a, ssa_label(s, here.s0, traps.unreachable)); }
-            }
-            else if c.op == SO_CAS {
-                let x = s.values[v];
-                let idx = ssa_index(s, x.a, pos + 1);
-                let q = ssa_index(s, x.c, pos + 1) as! u8;
-                ssa_mem(s, a, false, 0xF0, true, 0xB1, q, idx, x.scale, x.imm as! i64);
-            }
-            else if c.op == SO_CALL && s.values[v].scale == 1 {
-                // The entries of a table come after the lengths of all tables.
-                let call = s.values[v];
-                if m.tables[call.c].ty.index_type == wtype::IndexType.I32 { x64_mov_rr(a, false, SSA_CALLEE, SSA_CALLEE); }
-                x64_mov_rm(a, true, R10, R15, TABLE_BASE);
-                x64_alu_rm(a, true, 0x3B, SSA_CALLEE, R10, call.c * 8);
-                x64_jcc(a, CC_AE, traps.table_bounds);
-                x64_rex(a, true, SSA_CALLEE, SSA_CALLEE, R10);
-                a.code.push(0x8B);
-                x64_modrm_sib_disp(a, SSA_CALLEE, R10, SSA_CALLEE, table_offset(m, call.c as i64) as! i32, 3);
-                let ty = call.imm as! i64;
-                if s.dispatch.len == 0 { s.dispatch.resize(m.subtypes.len, -1); }
-                if s.dispatch[ty] < 0 { s.dispatch[ty] = x64_new_label(a); }
-                x64_call(a, s.dispatch[ty]);
-            }
-            else if c.op == SO_CALL {
-                let f = s.values[v].imm as i64;
-                if s.labels[f] >= 0 { x64_call(a, s.labels[f]); }
-                else {
-                    x64_call(a, func_lbls[f]);
-                    let ty = m.subtypes[wdec_func_type(m, f as! u32)];
-                    let delta = (ssa_width(m, ty.start1, ty.len1) - ssa_width(m, ty.start2, ty.len2)) * 8;
-                    if delta != 0 { x64_lea_disp(a, RSP, RSP, (0 - delta) as! i32); }
-                }
-            } else if c.op == SO_RET {
-                ssa_leave(s, a);
-                if c.tail >= 0 { x64_jmp(a, s.labels[c.tail]); } else { x64_ret(a); }
-            }
-            else if c.op == SO_TRAP { x64_jmp(a, traps.unreachable); }
-            else if c.op == SO_BRANCH {
-                let yes = ssa_label(s, here.s0, traps.unreachable);
-                let no = ssa_label(s, here.s1, traps.unreachable);
-                let next = ssa_follow(s, follow, traps.unreachable);
-                var last = here.cond;
-                if s.values[last].op == SO_CONST {
-                    // Known only after the graph was made.
-                    let t = if s.values[last].imm as! u32 != 0 { yes } else { no };
-                    if t != next { x64_jmp(a, t); }
-                    continue;
-                }
-                while s.values[last].folded && s.values[last].scale == 1 && (s.values[last].op == 0x71 || s.values[last].op == 0x72) {
-                    ssa_emit_joined(s, a, s.values[last].a, pos, s.values[last].op == 0x72, yes, no);
-                    last = s.values[last].b;
-                }
-                let cc = ssa_condition(s, a, last, pos);
-                if cc == 0xFE {
-                    x64_jcc(a, CC_P, no);
-                    x64_jcc(a, CC_NE, no);
-                    if yes != next { x64_jmp(a, yes); }
-                } else if cc == 0xFD {
-                    x64_jcc(a, CC_P, yes);
-                    x64_jcc(a, CC_NE, yes);
-                    if no != next { x64_jmp(a, no); }
-                } else if yes == next { if no != next { ssa_jcc(a, cc ^ 1, no); } }
-                else if no != next && s.blocks[here.s1].freq > s.blocks[here.s0].freq {
-                    ssa_jcc(a, cc ^ 1, no);
-                    x64_jmp(a, yes);
-                } else {
-                    ssa_jcc(a, cc, yes);
-                    if no != next { x64_jmp(a, no); }
-                }
-            } else if c.op == SO_TABLE {
-                var targets: i64[>..] = [];
-                for k in 0..here.table_len { targets.push(ssa_label(s, s.table_pool[here.table + k], traps.unreachable)); }
-                let n = targets.len - 1;
-                let def_lbl = targets[n];
-                var sparse = false;
-                if n >= 128 {
-                    var runs: i64 = 1;
-                    var exceptions: i64 = 0;
-                    for k in 0..n {
-                        if k > 0 && targets[k] != targets[k - 1] { runs += 1; }
-                        if targets[k] != def_lbl { exceptions += 1; }
-                        if min(runs, exceptions) > 16 { break; }
-                    }
-                    sparse = min(runs, exceptions) <= 16;
-                }
-                if sparse {
-                    x64_emit_br_table_pic(a, targets[..n], def_lbl, false, false, false, s.values[here.cond].zero);
-                } else {
-                    let tbl_lbl = x64_new_label(a);
-                    if !here.table_checked {
-                        x64_cmp_ri(a, false, RAX, n as! i32);
-                        x64_jcc(a, CC_AE, def_lbl);
-                    }
-                    if !s.values[here.cond].zero && !here.table_zero { x64_mov_rr(a, false, RAX, RAX); }
-                    x64_lea_rip(a, RCX, 0, tbl_lbl);
-                    // lea rcx, [rcx + rax*4]; movsxd rdx, dword [rcx]; add rcx, rdx; jmp rcx
-                    a.code.append([0x48, 0x8D, 0x0C, 0x81, 0x48, 0x63, 0x11]);
-                    x64_add_rr(a, true, RCX, RDX);
-                    a.code.append([0xFF, 0xE1]);
-                    tbl_lbls.push(tbl_lbl);
-                    tbl_starts.push(tbl_targets.len);
-                    tbl_lens.push(n);
-                    for k in 0..n { tbl_targets.push(targets[k]); }
-                }
-            } else if c.op == SO_MOVI {
-                let to = ssa_loc(s, v, pos + 2);
-                if to > -10 { ssa_put_const(s, a, s.values[v].a, to); }
-            }
-            else if c.op == SO_LEA {
-                let x = s.values[v];
-                var p = ssa_index(s, x.a, pos);
-                var q = ssa_index(s, x.b, pos);
-                let d = ssa_result_gpr(s, v, pos);
-                if x.scale == 0 && x.imm == 0 && p == d as i64 { x64_add_rr(a, x.c == 0, d, q as! u8); }
-                else {
-                    // RBP and R13 as the base need an extra byte.
-                    if x.scale == 0 && x.imm == 0 && p & 7 == 5 { let t = p; p = q; q = t; }
-                    ssa_lea(a, x.c == 0, d, p as! u8, q as! u8, x.scale, x.imm as! i32);
-                }
-            } else if c.op == SO_CHECK {
-                let l = ssa_loc(s, s.values[v].a, pos);
-                if a.free_r13_r14 || a.free_r13 {
-                    if ssa_is_gpr(l) { x64_alu_rm(a, true, 0x3B, l as! u8, R15, a.mem0_len_slot); }
-                    else { s.failed = true; }
-                } else {
-                    if ssa_is_gpr(l) { x64_cmp_rr(a, true, l as! u8, R13); }
-                    else if ssa_is_memory(l) { x64_alu_rm(a, true, 0x39, R13, RSP, ssa_offset(s, l)); }
-                    else { s.failed = true; }
-                }
-                x64_jcc(a, CC_AE, traps.bounds);
-            } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
-            else if c.op == SO_CLEAR { ssa_emit_clear(s, a, v, pos); }
-            else if ssa_loads(c.op) { ssa_emit_load(s, a, v, pos); }
-            else if ssa_stores(c.op) { ssa_emit_store(s, a, v, pos); }
-            else if ssa_lane_loads(c.op) { ssa_emit_lane_load(s, a, v, pos); }
-            else if c.op == SO_BORROW {
-                let x = s.values[v];
-                let wide = x.imm == 63;
-                let d = ssa_result_gpr(s, v, pos);
-                let q = ssa_loc(s, x.b, pos);
-                if ssa_is_gpr(q) { x64_rex(a, wide, 0, 0, q as! u8); a.code.append([0x0F, 0xBA]); x64_modrm_reg(a, 4, q as! u8); } // bt
-                else if ssa_is_memory(q) { x64_rex(a, wide, 0, 0, RSP); a.code.append([0x0F, 0xBA]); x64_modrm_disp(a, 4, RSP, ssa_offset(s, q)); }
-                else { s.failed = true; }
-                a.code.push(x.imm as! u8);
-                ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos)); // a mov, which leaves the flags alone
-                x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, if x.scale == 1 { 2 } else { 3 }, d); a.code.push(0); // adc or sbb
-            }
-            else if c.op == SO_SWAP {
-                let x = s.values[v];
-                let d = ssa_result_gpr(s, v, pos);
-                if s.values[x.a].folded {
-                    let l = s.values[x.a];
-                    ssa_mem(s, a, !x.zero, 0, true, 0x38, d, ssa_index(s, l.a, pos), l.scale, l.b, 0xF0); // movbe
-                } else {
-                    ssa_to_reg(s, a, !x.zero, d, ssa_loc(s, x.a, pos));
-                    x64_rex(a, !x.zero, 0, 0, d); a.code.push(0x0F); a.code.push(0xC8 + (d & 7)); // bswap
-                }
-            } else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
-            else if c.op == SO_RECORD {
-                let r = ssa_result_gpr(s, v, pos);
-                let x = s.values[v];
-                let start = (x.imm >> 32) as! i64;
-                x64_mov_rodata_addr(a, r, ssa_table(a, s.tables[start..start + (x.imm & 0xFFFFFFFF) as! i64]));
-                x64_alu_rr(a, true, 0x29, r, R12);
-                if x.c != 0 { x64_alu_ri(a, true, 5, r, x.c); }
-            }
-            else if c.op == 0x3F { x64_mov_rm(a, true, ssa_result_gpr(s, v, pos), R15, 0); }
-            else if c.op == 0x40 { stubs.mem_grow_used = true; x64_call(a, stubs.mem_grow_lbl); x64_mov_rr(a, s.memory64, RAX, RAX); }
-            else if c.op == 0x23 {
-                let base, disp = x64_global_address(a, s.values[v].imm as! i32);
-                if s.values[v].ty == ST_INT { x64_mov_rm(a, !s.values[v].zero, ssa_result_gpr(s, v, pos), base, disp); }
-                else { x64_movsd_rm(a, ssa_result_xmm(s, v, pos), base, disp); }
-            } else if c.op == 0x24 {
-                let x = s.values[v];
-                let base, disp = x64_global_address(a, x.imm as! i32);
-                if s.values[x.a].op == SO_CONST { x64_mov_mi32(a, true, base, disp, s.values[x.a].imm as! i32); }
-                else if s.values[x.a].ty == ST_INT { x64_mov_mr(a, true, base, disp, ssa_index(s, x.a, pos) as! u8); }
-                else { x64_movsd_mr(a, base, disp, ssa_xmm(s, x.a, pos)); }
-            } else if c.op == 0xFC0A { stubs.memcpy_used = true; x64_call(a, stubs.memcpy_lbl); }
-            else if c.op == 0xFC0B { stubs.memset_used = true; x64_call(a, stubs.memset_lbl); }
-            else if ssa_compares(c.op) {
-                let cc = ssa_flags(s, a, v, pos);
-                let d = ssa_result_gpr(s, v, pos);
-                if cc == 0xFE || cc == 0xFD {
-                    let done = x64_new_label(a);
-                    x64_mov_ri32(a, d, if cc == 0xFE { 0 } else { 1 });
-                    x64_jcc(a, CC_P, done);
-                    x64_setcc(a, if cc == 0xFE { CC_E } else { CC_NE }, d);
-                    x64_bind(a, done);
-                } else {
-                    x64_setcc(a, cc, d);
-                    if !s.values[v].rough {
-                        x64_movzx_r8(a, d, d);
-                        ssa_zero_known(a, false, d, cc, false);
-                    }
-                }
-            } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
-            else if c.op >= 0xFD00 { ssa_emit_simd(s, a, v, pos); }
-            else if !ssa_emit_float(s, a, v, pos, traps) { ssa_emit_other(s, a, v, pos); }
-            if c.op != SO_ENTRY && c.op != SO_JUMP && c.op != SO_BRANCH { ssa_fwd_clear(fwd_slot); }
-            // Results that arrive in certain places.
-            if c.defs_len > 0 {
-                for d in c.defs..c.defs + c.defs_len {
-                    let x = s.ra_defs[d];
-                    if x.fixed == -1 { continue; }
-                    s.ra_batch.push(SsaMove { pos: -1, from: x.fixed, to: ssa_loc(s, x.value, pos + 2), value: x.value, result: x.value, .. });
-                }
-                if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos + 2); }
-                for d in c.defs..c.defs + c.defs_len {
-                    let x = s.ra_defs[d];
-                    if c.op == SO_ENTRY && x.fixed == -1 { continue; }
-                    ssa_keep(s, a, x.value, pos + 2, fwd_slot, fwd_zero);
-                }
-            }
-        }
-        moved += next_move - first_move;
+        moved += ssa_emit_ops(s, a, m, b, follow, edges, inner, traps, func_lbls, stubs, tbl_lbls, tbl_starts, tbl_lens, tbl_targets, fwd_slot, fwd_zero);
     }
     if moved < inner.len { s.failed = true; }
     for b in apart {
         x64_bind(a, s.blocks[b].entry);
         ssa_enter(s, a);
         x64_jmp(a, s.blocks[b].label);
+    }
+    for b in bare_apart {
+        s.bare = true;
+        x64_bind(a, s.blocks[b].bare_ret);
+        ssa_fwd_clear(fwd_slot);
+        a.last_push_end = -1;
+        if x64_count_path.len > 0 && s.blocks[b].first >= 0 { x64_count_block(a, s.ranges[s.blocks[b].first].from); }
+        let _ = ssa_emit_ops(s, a, m, b, -1, edges, inner, traps, func_lbls, stubs, tbl_lbls, tbl_starts, tbl_lens, tbl_targets, fwd_slot, fwd_zero);
     }
     for ti in 0..tbl_lbls.len {
         x64_bind(a, tbl_lbls[ti]);
