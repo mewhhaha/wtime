@@ -34,6 +34,7 @@ fn a64_resident_table_grow(a: A64Asm&) {
 // across catches and callbacks. The collector walks the linked slabs up
 // to their individual high water marks, even after switching slabs.
 fn a64_store_exn_alloc(a: A64Asm&) {
+    let slab = a64_new_label(a);
     let fits = a64_new_label(a);
     let fail = a64_new_label(a);
     a64_mov_rr(a,true,9,0);
@@ -44,9 +45,15 @@ fn a64_store_exn_alloc(a: A64Asm&) {
     a64_mov_imm64(a,12,65536-16);
     a64_cmp(a,11,12,8,fail);
     a64_ldr64_uoff(a,0,9,472);
+    a64_cmp(a,0,31,0,slab);
+    a64_emit(a,0xb940040c);  // ldr w12,[x0,#4]
+    a64_emit(a,0x3708006c);  // tbnz w12,#1,+12
+    a64_emit(a,0x121c6d8c);  // and w12,w12,#-16
+    a64_add_rr(a,true,0,0,12);
     a64_ldr64_uoff(a,12,9,480);
     a64_sub_rr(a,true,12,12,0);
     a64_cmp(a,11,12,9,fits);
+    a64_bind(a,slab);
 
     a64_mov_imm64(a,0,0);
     a64_mov_imm64(a,1,65536);
@@ -66,8 +73,9 @@ fn a64_store_exn_alloc(a: A64Asm&) {
 
     a64_bind(a,fits);
     a64_emit(a,0xb900000a); // str w10,[x0]
+    a64_emit(a,0xb900040b); // str w11,[x0,#4]
+    a64_str64_uoff(a,0,9,472);
     a64_add_rr(a,true,11,0,11);
-    a64_str64_uoff(a,11,9,472);
     a64_ldr64_uoff(a,12,9,464);
     a64_str64_uoff(a,11,12,8);
     a64_ret(a);

@@ -25,6 +25,12 @@ All notable changes to `wtime` are documented in this file.
 - Optimized x64 code with more values than registers could overwrite a
   floating-point operand just before its instruction read it, so that
   `i32.trunc_sat_f32_u`, for example, converted another number.
+- Programs and libraries of `wtime-aot` stopped with "Trap: out of bounds" (or
+  trap 12) after 262,144 exceptions, or fewer with larger payloads, even if each
+  one was caught. A caught exception now leaves no memory behind, unless
+  `catch_ref` or `catch_all_ref` gives the program a reference to it. Those still
+  stay as long as the instance, with room for 16 million small ones. In the
+  runtime, a Store also uses the memory of caught exceptions again.
 
 ## [0.18.61] - 2027-01-01
 

@@ -346,6 +346,7 @@ root struct X64Asm {
     uses_r13: bool[>..] = [],
     uses_r14: bool[>..] = [],
     exception_offset: i32 = 0,
+    exception_bytes: i32 = 0,
     uncaught: i64 = -1,
     exception_full: i64 = -1,
     caller_guards: bool = false,

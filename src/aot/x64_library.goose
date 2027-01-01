@@ -586,7 +586,7 @@ fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: 
         let empty = x64_new_label(a);
         x64_mov_rm(a,true,RDI,R8,a.exception_offset);
         xl_zero(a,RDI,empty);
-        x64_mov_ri32(a,RSI,NATIVE_EXN_HEADER+NATIVE_EXN_BYTES);
+        x64_mov_ri32(a,RSI,NATIVE_EXN_HEADER+(a.exception_bytes as u32));
         xl_unmap(a);
         x64_bind(a,empty);
     }
@@ -1194,7 +1194,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_rr(a,true,RBP,RDI);
     x64_mov_rr(a,true,RBX,RDX);
     x64_mov_rr(a,false,R14,R9);
-    let reserve: u64 = if a.exceptions { (NATIVE_EXN_HEADER+NATIVE_EXN_BYTES) as u64 } else { 0 };
+    let reserve: u64 = if a.exceptions { NATIVE_EXN_HEADER+(a.exception_bytes as u64) } else { 0 };
     let length = (xl_stack_top() as u64)+worker_table_bytes+reserve;
     let ready_arena = x64_new_label(a);
     if !a.scrub_library {
@@ -1225,7 +1225,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_ri32(a,RDI,0);
     x64_mov_ri64(a,RSI,length);
     x64_mov_ri32(a,RDX,3);
-    x64_mov_ri32(a,R10,0x22);
+    x64_mov_ri32(a,R10,if a.exceptions { 0x4022 } else { 0x22 });
     x64_mov_ri64(a,R8,0xffffffffffffffff);
     x64_mov_ri32(a,R9,0);
     x64_syscall(a);

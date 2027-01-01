@@ -370,12 +370,11 @@ fn x64_native_throw(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction, 
         x64_mov_rm(a,true,RAX,R15,a.exception_offset);
         x64_mov_rm(a,true,R11,RAX,0);
         x64_lea_disp(a,RDX,R11,size);
-        x64_cmp_ri(a,true,RDX,NATIVE_EXN_BYTES as i32);
+        x64_cmp_ri(a,true,RDX,a.exception_bytes);
         x64_jcc(a,CC_A,a.exception_full);
-        x64_mov_mr(a,true,RAX,0,RDX);
         x64_add_ri(a,true,R11,NATIVE_EXN_HEADER as i32);
         x64_add_rr(a,true,RAX,R11);
-        x64_mov_ri32(a,RCX,ins.a);
+        x64_mov_ri64(a,RCX,native_exn_header(ins.a,size));
         x64_mov_mr(a,true,RAX,0,RCX);
         for j in words.len {
             x64_pop(a,RCX);
@@ -399,7 +398,7 @@ fn x64_native_catch(a: X64Asm&, m: const wdec::Module&, c: wdec::CatchRec, slot:
     if c.has_tag {
         var words: i32[>..] = [];
         let size = native_exn_words(m,c.tag,words);
-        x64_cmp_ri(a,true,R11,(NATIVE_EXN_BYTES+NATIVE_EXN_HEADER) as i32-size);
+        x64_cmp_ri(a,true,R11,a.exception_bytes+(NATIVE_EXN_HEADER as i32)-size);
         x64_jcc(a,CC_A,bad);
         if spectre { store_fence(a); }
         for off in words {
@@ -407,7 +406,21 @@ fn x64_native_catch(a: X64Asm&, m: const wdec::Module&, c: wdec::CatchRec, slot:
             x64_push(a,RCX);
         }
     }
-    if (c.kind&1) != 0 { x64_push(a,R11); }
+    if (c.kind&1) != 0 {
+        // Keep the record for as long as the instance.
+        let kept = x64_new_label(a);
+        x64_push(a,R11);
+        x64_mov_rm(a,true,RAX,R15,a.exception_offset);
+        x64_add_rr(a,true,R11,RAX);
+        x64_mov_rm(a,false,RCX,R11,4);
+        x64_add_rr(a,true,RCX,R11);
+        x64_sub_rr(a,true,RCX,RAX);
+        x64_sub_ri(a,true,RCX,NATIVE_EXN_HEADER as i32);
+        a.code.append([0x48,0x3b,0x08]); // cmp rcx,[rax]
+        x64_jcc(a,CC_BE,kept);
+        x64_mov_mr(a,true,RAX,0,RCX);
+        x64_bind(a,kept);
+    }
     x64_xor_rr(a,false,R11,R11);
     x64_jmp(a,target);
     x64_bind(a,next);
@@ -3834,7 +3847,7 @@ fn x64_map_extra(a: X64Asm&, cap: u64, trap: i64) {
 
 fn x64_init_extra(a: X64Asm&, m: const wdec::Module&, roles: const u8[:], trap: i64) {
     if a.exceptions {
-        x64_map_extra(a,(NATIVE_EXN_BYTES+NATIVE_EXN_HEADER) as u64,trap);
+        x64_map_extra(a,(a.exception_bytes as u64)+NATIVE_EXN_HEADER,trap);
         x64_mov_mr(a,true,R15,a.exception_offset,RAX);
     }
     if m.memories.len <= 1 { return; }
@@ -6078,6 +6091,7 @@ fn compile_x64_with_labels<Finish,Bind>(
     let library_init = if cdylib { x64_new_label(a) } else { -1 };
     if m.imported_tags != 0 { return wtype::err_new(wtype::ErrorKind.Link,"tag imports require a Store"); }
     a.exceptions = m.tags.len != 0;
+    a.exception_bytes = (if a.windows_abi { NATIVE_EXN_BYTES } else { native_exn_bytes(m) }) as i32;
     a.uncaught = traps.unreachable;
     let inc_chk = session;
     let has_session = if inc_chk { inc_chk.enabled } else { false };

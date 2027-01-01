@@ -237,6 +237,29 @@ fn arm_store_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
     a64_str64_uoff(a,15,9,128);
 }
 
+// Mark the record at X2 as store_caught does.
+fn arm_store_caught(a: A64Asm&, captured: bool) {
+    a64_emit(a,0x39401040); // ldrb w0,[x2,#4]
+    if !captured { a64_emit(a,0x37000060); } // tbnz w0,#0,+12
+    a64_emit(a,if captured { 0x32000000 } else { 0x321f0000 }); // orr w0,w0,#1 or #2
+    a64_emit(a,0x39001040); // strb w0,[x2,#4]
+}
+
+// Add the record of X15 to the used bytes, unless it is among them.
+fn a64_keep_exception(a: A64Asm&, m: const wdec::Module&) {
+    let kept = a64_new_label(a);
+    a64_exception_base(a,m);
+    a64_add_rr(a,true,3,2,15);
+    a64_emit(a,0xb9400460); // ldr w0,[x3,#4]
+    a64_add_rr(a,true,0,0,15);
+    a64_mov_imm64(a,1,NATIVE_EXN_HEADER as u64);
+    a64_sub_rr(a,true,0,0,1);
+    a64_ldr64_uoff(a,1,2,0);
+    a64_cmp(a,0,1,9,kept);
+    a64_str64_uoff(a,0,2,0);
+    a64_bind(a,kept);
+}
+
 fn a64_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
     if ins.opcode == 10 {
         a64_pop_x22(a,15);
@@ -256,12 +279,11 @@ fn a64_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
     a64_ldr64_uoff(a,15,2,0);
     a64_mov_imm64(a,1,size as u64);
     a64_add_rr(a,true,1,1,15);
-    a64_mov_imm64(a,0,NATIVE_EXN_BYTES as u64);
+    a64_mov_imm64(a,0,native_exn_bytes(m) as u64);
     a64_cmp(a,1,0,8,a.traps[12]);
-    a64_str64_uoff(a,1,2,0);
     a64_add_imm(a,true,15,15,NATIVE_EXN_HEADER);
     a64_add_rr(a,true,2,2,15);
-    a64_mov_imm64(a,0,ins.a as u64);
+    a64_mov_imm64(a,0,native_exn_header(ins.a,size));
     a64_str64_uoff(a,0,2,0);
     for j in words.len { a64_exception_word(a,words[words.len-1-j] as u32,true); }
 }
@@ -1582,11 +1604,12 @@ fn a64_compile_one_body(
                                 a64_spec_barrier(a);
                             }
                             a64_str64_uoff(a,31,9,128);
+                            arm_store_caught(a,(c.kind&1) != 0);
                             a64_mov_rr(a,true,15,2);
                         } else if c.has_tag {
                             a64_exception_base(a,m);
                             a64_add_rr(a,true,2,2,15);
-                            a64_ldr64_uoff(a,0,2,0);
+                            a64_emit(a,0xb9400040); // ldr w0,[x2]
                             a64_mov_imm64(a,1,c.tag as u64);
                             a64_cmp(a,0,1,1,miss);
                         }
@@ -1595,14 +1618,17 @@ fn a64_compile_one_body(
                             var words: i32[>..] = [];
                             let size = native_exn_words(m,c.tag,words);
                             if !a.store_memory {
-                                a64_mov_imm64(a,0,(NATIVE_EXN_BYTES+NATIVE_EXN_HEADER) as u64);
+                                a64_mov_imm64(a,0,(native_exn_bytes(m)+NATIVE_EXN_HEADER) as u64);
                                 a64_mov_imm64(a,1,size as u64);
                                 a64_add_rr(a,true,1,15,1);
                                 a64_cmp(a,1,0,8,a.traps[4]);
                             }
                             for off in words { a64_exception_word(a,off as u32,false); }
                         }
-                        if (c.kind&1) != 0 { a64_push_x22(a,15); }
+                        if (c.kind&1) != 0 {
+                            a64_push_x22(a,15);
+                            if !store { a64_keep_exception(a,m); }
+                        }
                         a64_mov_imm64(a,15,0);
                         let tid = blk_ends.len-1-(c.label as i64);
                         if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }

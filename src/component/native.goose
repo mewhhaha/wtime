@@ -997,6 +997,12 @@ fn take_pending_exception(inst: ComponentInstance&) -> NativeException, bool {
     }
     let ex = NativeException { inst.exception_owner,inst.exception_records.len };
     inst.exception_records.push(inst.pending_exception);
+    // A later catch must not free the record that the host keeps.
+    var mark: u8[1] = [0];
+    if wwasi::heap_copy(mark,inst.pending_exception+4,0) {
+        mark[0] |= 1;
+        let _ = wwasi::heap_copy(mark,inst.pending_exception+4,1);
+    }
     inst.pending_exception = 0;
     return ex,true;
 }

@@ -14,6 +14,10 @@ def compile_numeric(compiler, tmp, stem, source, backend="c", flags=(), features
     else:
         lib = tmp / (stem + ".so")
         subprocess.run([compiler, wasm, "--backend", backend, "--cdylib", *flags, "-o", lib], check=True, timeout=120)
+    return load(lib)
+
+
+def load(lib):
     api = ctypes.CDLL(lib)
     ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
     api.wtime_aot_new.argtypes = [ptr, ptr, word, ctypes.POINTER(byte)]
