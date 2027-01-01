@@ -225,8 +225,8 @@ int main(int argc, char **argv) {
     void *(*create)(void *, int32_t (*)(void *, void *, uint32_t, uint64_t, uint64_t, uint64_t *), uint64_t, uint8_t *) =
         dlsym(so, "wtime_aot_new");
     int32_t (*call)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *) = dlsym(so, "wtime_aot_call_export");
-    // Clear flags, one of them, all, other rounding, subnormals off, and unmasked.
-    const unsigned modes[] = {0x1f80, 0x1fa0, 0x1fbf, 0x5f80, 0x7fbf, 0x9fc0, 0x9fe0, 0x0000, 0x003f};
+    // Clear flags, one of them, all, other rounding, subnormals off in either or both ways, and unmasked.
+    const unsigned modes[] = {0x1f80, 0x1fa0, 0x1fbf, 0x5f80, 0x7fbf, 0x1fc0, 0x9fa0, 0x9fc0, 0x9fe0, 0x0000, 0x003f};
     const struct { const char *name; uint32_t want; int trap; } cases[] = {
         {"round", 0x3f800000, 0}, {"small", 0x00400000, 0}, {"tiny", 0x00c00000, 0}, {"zero", 0x7f800000, 0}, {"calm", 7, 0},
         {"bad", 0, 1}, {"round", 0x3f800000, 0}, {"back", 0x3f800001, 0}, {"round", 0x3f800000, 0},
