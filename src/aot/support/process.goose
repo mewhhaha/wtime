@@ -429,6 +429,14 @@ fn free_file_buffer(buf: i64, size: i64) {
     if kept == 0 || buffer_get(kept) != buf { let _ = free_buffer(buf, size); }
 }
 
+// Give back the last bytes that reserve_guest added.
+fn drop_reserved(control: i64, size: i64) {
+    let ctrl = store_address(control);
+    let reg = store_address(buffer_get(ctrl + 16));
+    buffer_set(ctrl + 8, buffer_get(ctrl + 8) - size);
+    buffer_set(reg, buffer_get(reg) - size);
+}
+
 export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
     let fd = open_path(ptr, len, false, 0x80000, 0);
     if fd < 0 { return 0; }
@@ -458,11 +466,7 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
             }
             let _ = sys_close(fd);
             if !ok || pos < stat[6] {
-                let drop = if ok { stat[6] - pos } else { stat[6] };
-                let ctrl = store_address(control);
-                let reg = store_address(buffer_get(ctrl + 16));
-                buffer_set(ctrl + 8, buffer_get(ctrl + 8) - drop);
-                buffer_set(reg, buffer_get(reg) - drop);
+                drop_reserved(control, if ok { stat[6] - pos } else { stat[6] });
             }
             return if ok { 1 } else { 0 };
         }

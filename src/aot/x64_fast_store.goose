@@ -1847,7 +1847,7 @@ fn fast_store_compile(
     }
     if !has_start || !has_mem { return false; }
 
-    var plan = waot::StorePlan { canon_count: canon_count, .. };
+    var plan = waot::StorePlan { canon_count: canon_count, no_table_grow: true, .. };
     plan.slots.append(canon_ids);
     if !waot::encode_store_metadata(m, plan, meta_bytes_out, false) { return false; }
     if plan.gc || plan.continuations || plan.exceptions || plan.threads { return false; }

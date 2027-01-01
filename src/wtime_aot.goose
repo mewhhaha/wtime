@@ -621,7 +621,8 @@ fn run_with_cache(
     if native_cache {
         var expected_sha: u8[>..] = [];
         var cached_art: u8[>..] = [];
-        let hit_rc = wpath::read_cache_entry(cache_dir, key, artifact_name, expected_sha, cached_art);
+        let hit_rc = if waot::cache_entry_intact(cache_dir, key, artifact_name) { 2 }
+            else { wpath::read_cache_entry(cache_dir, key, artifact_name, expected_sha, cached_art) };
         if hit_rc == 2 {
             waot::check_time(options, start);
             write_stdout(build_out_path);
@@ -655,6 +656,7 @@ fn run_with_cache(
 
 fn compile_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
     if tag == waot::MERKLE_JOB { return waot::merkle256k_worker(slot, total, input, tag, out); }
+    if tag == waot::ENTRY_JOB { return waot::cache_entry_worker(slot, total, input, tag, out); }
     if (tag & waot::A64_JOB) != 0 { return waot::a64_aot_worker(slot, total, input, tag, out); }
     if (tag&waot::BASELINE_JOB) == 0 { return waot::x64_aot_worker(slot,total,input,tag,out); }
     if input.len < 36 { return false; }

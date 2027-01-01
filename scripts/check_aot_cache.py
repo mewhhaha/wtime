@@ -1,6 +1,7 @@
 """Replay cache recovery tests through each compiler's Linux CLI."""
 import argparse
 import os
+import random
 from pathlib import Path
 import stat
 import subprocess
@@ -118,6 +119,49 @@ def outputs(compiler, root, module):
         print(f"{compiler} {backend} reused an immutable entry and repaired both permission changes", flush=True)
 
 
+def large_entry(compiler, root):
+    """Entries of a few MB are checked on several threads, in leaves of 256 KiB. Find damage in any of them."""
+    size = (9 << 18) + 4321
+    data = random.Random(1).randbytes(size)
+    wat = root / "large.wat"
+    text = "".join(f"\\{byte:02x}" for byte in data)
+    wat.write_text(f'(module (memory 64) (data (i32.const 0) "{text}") (func (export "_start")))')
+    module = wat.with_suffix(".wasm")
+    subprocess.run(["wat2wasm", wat, "-o", module], check=True)
+    cmd = [compiler, "build", module, "--backend", "x64", "--cdylib", "--cache", root / "large cache"]
+    cpus = sorted(os.sched_getaffinity(0))
+
+    def build(only=None):
+        pin = (lambda: os.sched_setaffinity(0, {only})) if only is not None else None
+        return Path(subprocess.check_output(cmd, text=True, timeout=60, preexec_fn=pin).strip())
+
+    path = build()
+    good = path.read_bytes()
+    assert len(good) > size
+    for only in (None, cpus[0]):
+        before = path.stat()
+        assert build(only) == path and path.stat().st_mtime_ns == before.st_mtime_ns
+        for at in (0, 1 << 18, len(good) // 2, len(good) - 1):
+            bad = bytearray(good)
+            bad[at] ^= 1
+            damage(path, bad)
+            assert build(only) == path and path.read_bytes() == good, at
+        for bad in (good[:-1], good + b"\0", good[:1 << 18], good[:5 << 18], b""):
+            damage(path, bad)
+            assert build(only) == path and path.read_bytes() == good, len(bad)
+        digest = path.with_name(path.name + ".sha256")
+        text = digest.read_bytes()
+        damage(digest, text[:20] + (b"0" if text[20:21] != b"0" else b"1") + text[21:], 0o444)
+        assert build(only) == path and digest.read_bytes() == text
+    print(f"{compiler} found damage in every part of a {len(good)} byte entry", flush=True)
+
+
+def damage(path, data, mode=0o555):
+    path.chmod(0o755)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bootstrap", type=Path, required=True)
@@ -138,6 +182,7 @@ def main():
             alias = folder / "module link.wasm"
             alias.symlink_to(module)
             outputs(compiler, folder, alias)
+        large_entry(compilers[1], root)
         writable = root / "writable"
         writable.mkdir()
         writable.chmod(0o777)

@@ -9,6 +9,7 @@ import types.parallel;
 import runtime.digest;
 
 const MERKLE_JOB: i64 = 0x40000000;
+const ENTRY_JOB: i64 = 0x50000000;
 
 fn merkle256k_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
     out.clear();
@@ -188,6 +189,59 @@ fn sidecar_digest(artifact: const u8[:], digest: u8[>..]&, allow_parallel: bool 
     merkle256k_fast(artifact, root);
     digest.append("merkle256k:");
     wrt::digest_hex(root, digest);
+}
+
+// The input holds the lengths of the directory and the key, then the directory, the key and the file name.
+fn cache_entry_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+    let _ = tag;
+    out.clear();
+    if input.len < 8 { return false; }
+    let key = 8 + (binary::u32le(input, 0) as i64);
+    let name = key + (binary::u32le(input, 4) as i64);
+    if name > input.len || total <= 0 { return false; }
+    return wpath::cache_entry_leaves(input[8..key], input[key..name], input[name..], slot, total, out) > 0;
+}
+
+// Checks a large cache entry on several threads, each of which reads its own share of the file. False means that the
+// caller has to check it: the entry is small or wrong, or there is only one processor.
+fn cache_entry_intact(dir: const u8[:], key: const u8[:], name: const u8[:]) -> bool {
+    var expected: u8[>..] = [];
+    let size = wpath::cache_entry_leaves(dir, key, name, 0, 0, expected);
+    if size < 2097152 || expected.len != 76 { return false; }
+    let nleaves = (size + 262143) / 262144;
+    var lanes = wtype::map_available();
+    if lanes > 8 { lanes = 8; }
+    if lanes > nleaves / 4 { lanes = nleaves / 4; }
+    if lanes < 2 { return false; }
+    var input: u8[>..] = [];
+    binary::write_u32le(input, dir.len as u32);
+    binary::write_u32le(input, key.len as u32);
+    input.append(dir);
+    input.append(key);
+    input.append(name);
+    var workers: i64[>..] = [];
+    let handle = wtype::spawn_blob_workers(input, ENTRY_JOB, lanes, workers);
+    if handle <= 0 { return false; }
+    var tree: u8[>..] = [];
+    tree.append("WTIME-MERKLE256K-1");
+    binary::write_u64le(tree, size as u64);
+    var own: u8[>..] = [];
+    var ok = cache_entry_worker(0, lanes, input, ENTRY_JOB, own);
+    let joined = wtype::join_blob_workers(workers);
+    ok = ok && joined;
+    tree.append(own);
+    for slot in 1..lanes {
+        if ok && wtype::blob_take(tree, handle, slot) <= 0 { ok = false; }
+    }
+    let _ = wtype::blob_close(handle);
+    if !ok || tree.len != 26 + nleaves * 32 { return false; }
+    var root: u8[>..] = [];
+    sha256_pair_fast(tree, [], root);
+    var digest: u8[>..] = [];
+    digest.append("merkle256k:");
+    wrt::digest_hex(root, digest);
+    digest.push('\n');
+    return digest == expected;
 }
 
 fn cache_hit(path: const u8[:]) -> bool {

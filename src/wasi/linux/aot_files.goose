@@ -16,6 +16,8 @@ extern fn aot_write_native(path: const u8[:], data: const u8[:]) -> i64 = "wt_ao
 extern fn aot_cache_dir_native(path: const u8[:], out: u8[>..]&, info: u8[:]) -> i64 = "wt_aot_cache_dir";
 extern fn aot_cache_hit_native(dir: const u8[:], key: const u8[:], name: const u8[:],
                                sha: u8[>..]&, art: u8[>..]&) -> i64 = "wt_aot_cache_hit";
+extern fn aot_cache_leaves_native(dir: const u8[:], key: const u8[:], name: const u8[:],
+                                  slot: i64, lanes: i64, out: u8[>..]&) -> i64 = "wt_aot_cache_leaves";
 extern fn aot_cache_publish_native(dir: const u8[:], out: u8[>..]&, info: u8[:], name: const u8[:],
                                    art: const u8[:], sha: const u8[:]) -> i64 = "wt_aot_cache_publish";
 
@@ -107,6 +109,12 @@ fn cache_result(rc: i64, path: const u8[:], resolved: const u8[:], info: const u
 fn read_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],
                     sha: u8[>..]&, art: u8[>..]&) -> i64 {
     return aot_cache_hit_native(dir, key, name, sha, art);
+}
+
+// Appends the digests of one lane's share of the 256 KiB leaves of an entry, or with no lanes its sidecar.
+// Returns the size of the artifact, or -1.
+fn cache_entry_leaves(dir: const u8[:], key: const u8[:], name: const u8[:], slot: i64, lanes: i64, out: u8[>..]&) -> i64 {
+    return aot_cache_leaves_native(dir, key, name, slot, lanes, out);
 }
 
 fn publish_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],

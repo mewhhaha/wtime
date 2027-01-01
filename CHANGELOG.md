@@ -4,6 +4,15 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `wtime-aot build` confirms large cache entries on several threads, and a tool
+  asks the processor for its features only once. An 8 MB library comes out of
+  the cache in 10 instead of 17 ms.
+- In the runtime, a table that the module neither exports nor grows takes only
+  the memory of its first size instead of up to 1 MiB. Short programs start
+  about 0.3 ms sooner in `wtime-goose`.
+
 ## [0.18.62] - 2027-01-01
 
 ### Changed
