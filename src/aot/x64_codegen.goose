@@ -512,7 +512,8 @@ fn x64_compute_can_throw(m: const wdec::Module&, cdylib: bool, store: bool, out:
                 if ca_stk.len > 0 {
                     if ca_stk.pop() != 0 { ca_depth -= 1; }
                 }
-            } else if ca_depth == 0 {
+            } else if ca_depth == 0 || op == 0x12 || op == 0x13 || op == 0x15 {
+                // A tail call has left the try_table around it.
                 if op == 0x08 || op == 0x0A || op == 0x11 || op == 0x13 || op == 0x14 || op == 0x15 {
                     out[fidx] = true;
                 } else if op == 0x10 || op == 0x12 {
@@ -4406,6 +4407,10 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 }
             }
         }
+        if x64_optimize && reserve >= 0 {
+            if a.callback < 0 { a.callback = x64_new_label(a); }
+            reserve = a.callback;
+        }
         wrappers.resize(m.imports.len, -1);
     }
     var needed: bool[>..] = [];
@@ -5695,6 +5700,14 @@ fn compile_x64_emit_all(
     }
     if pg_st && pg_st.path.len != 0 { x64_profile_finish(a, pg_st); }
     x64_jmp(a, exit_lbl);
+    if a.callback >= 0 {
+        // An import comes back with the globals in R14, and only R12 as for the program.
+        x64_bind(a, a.callback);
+        x64_set_view(a);
+        for ex in m.exports {
+            if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(m, ex.name) == "goose.reserve" { x64_jmp(a, func_lbls[ex.index]); break; }
+        }
+    }
 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let dg_st = debug;

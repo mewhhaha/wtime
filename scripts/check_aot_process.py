@@ -207,6 +207,33 @@ def compare_tools(tmp: Path, build: Path) -> None:
     print(f"Matched {len(cases)} compilations with access to one directory only")
 
 
+def check_optimized_callback(tmp: Path, build: Path) -> None:
+    # With --optimize, R14 points to the fields that a program reads most, here
+    # near 512. goose.reserve needs that too when an import calls it.
+    wat, wasm, exe = tmp / "callback.wat", tmp / "callback.wasm", tmp / "callback"
+    fields = " ".join(f"i64.const 0 i64.load offset={512 + i % 16 * 8} i64.add" for i in range(80))
+    wat.write_text(f"""(module
+      (import "env" "gs_os_read_file" (func $read (param i64 i64 i64) (result i64)))
+      (import "goose" "write" (func $write (param i64 i32)))
+      (memory (export "memory") i64 2 2)
+      (data (i64.const 16) "input")
+      (func $sum (result i64) i64.const 0 {fields})
+      (func (export "goose.reserve") (param i64 i64) (result i64)
+        i64.const 0 local.get 1 i64.store offset=520
+        i64.const 65536 call $sum i64.const 5 i64.div_u local.get 1 i64.sub i64.add)
+      (func (export "_start")
+        i64.const 16 i64.const 5 i64.const 0 call $read drop
+        i64.const 65536 i64.const 0 i64.load32_u offset=520 i32.wrap_i64 call $write))""")
+    subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
+    subprocess.run([build / "wtime-aot", wasm, "--backend", "x64", "--optimize", "--whole-program",
+                    "--unsafe-no-memory-checks", "-o", exe], check=True)
+    (tmp / "input").write_bytes(b"from a callback")
+    out = subprocess.run([exe, "--allow-files", str(tmp)], cwd=tmp, capture_output=True, timeout=15)
+    if (out.returncode, out.stdout, out.stderr) != (0, b"from a callback", b""):
+        raise AssertionError(out)
+    print("goose.reserve runs with --optimize when an import calls it")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bootstrap", type=Path, required=True, help="bootstrap wtime-aot binary")
@@ -218,6 +245,7 @@ def main() -> None:
         compare_names(Path(tmp).resolve(), args.build, args.bootstrap)
         compare_writes(Path(tmp).resolve(), args.build, args.bootstrap)
         compare_tools(Path(tmp).resolve(), args.build)
+        check_optimized_callback(Path(tmp).resolve(), args.build)
 
 
 if __name__ == "__main__":
