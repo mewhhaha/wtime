@@ -777,45 +777,46 @@ fn byte_post_step(code: const wdec::Instruction[:], plan: ByteLoop&) -> i32 {
     return 1;
 }
 
-fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:], stack_checked: bool = false) {
-    if code.len < 15 || (code[0].u64_val as! i64) != -64 || code[1].opcode != 0x20 { return; }
+fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:], stack_checked: bool = false, probe: bool = false) -> bool {
+    if code.len < 15 || (code[0].u64_val as! i64) != -64 || code[1].opcode != 0x20 { return false; }
     var plan = ByteLoop { cursor: code[1].a, limit: code[2].a, .. };
     var post_step: i32 = 0;
     if code[2].opcode != 0x20 || code[3].opcode != 0x4f || !byte_op(code[4],0x0d,1) {
         post_step = byte_post_step(code,plan);
-        if post_step == 0 { return; }
+        if post_step == 0 { return false; }
     } else {
-        if plan.cursor == plan.limit { return; }
+        if plan.cursor == plan.limit { return false; }
         var pos: i64 = 5;
         if code[6].opcode == 0x45 {
-            if !byte_filter_plan(code,pos,plan) { return; }
+            if !byte_filter_plan(code,pos,plan) { return false; }
         } else if !byte_sum_plan(code,pos,plan,true) {
             pos = 5;
-            if a.isa < 3 || !byte_hash_plan(code,pos,plan) { return; }
+            if a.isa < 3 || !byte_hash_plan(code,pos,plan) { return false; }
         }
         if pos+5 >= code.len || !byte_op(code[pos],0x20,plan.cursor) || !byte_op(code[pos+1],0x41,1) ||
            code[pos+2].opcode != 0x6a || !byte_op(code[pos+3],0x21,plan.cursor) ||
-           !byte_op(code[pos+4],0x0c,0) || code[pos+5].opcode != 0xb { return; }
+           !byte_op(code[pos+4],0x0c,0) || code[pos+5].opcode != 0xb { return false; }
     }
+    if probe { return true; }
     if plan.prime != 0 {
-        if stack_checked && (vs.pinned_mask & vs_reg_bit(R15)) != 0 { return; }
+        if stack_checked && (vs.pinned_mask & vs_reg_bit(R15)) != 0 { return false; }
         byte_hash_256(a, vs, offsets, plan, stack_checked);
         vs_bound_kill(vs, plan.cursor);
         vs_bound_kill(vs, plan.sum);
-        return;
+        return false;
     }
     let filter = plan.multiplier != 0;
     let lanes: i32 = if a.isa >= 4 { 32 } else { 16 };
     let stride: i32 = if plan.needle >= 0 { 32 } else if filter { lanes+1 } else { lanes*2 };
     let base = if plan.dst > plan.src { plan.dst } else { plan.src };
     let bound = if vs.min_mem0_bytes > 0x7fffffff { 0x7fffffff } else { vs.min_mem0_bytes };
-    if bound <= base { return; }
+    if bound <= base { return false; }
     var cap = bound-(base as u64);
     if filter {
         let distance = if plan.dst > plan.src { plan.dst-plan.src } else { plan.src-plan.dst };
         if cap > distance { cap = distance; }
     }
-    if cap < (stride as u64) { return; }
+    if cap < (stride as u64) { return false; }
     let scalar = x64_new_label(a);
     sparse_load_local32(a,vs,offsets,RAX,plan.cursor);
     if filter {
@@ -844,6 +845,7 @@ fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
     x64_bind(a,scalar);
     vs_bound_kill(vs,plan.cursor);
     if !filter { vs_bound_kill(vs,plan.sum); }
+    return true;
 }
 
 fn byte_filter_avx2_step(a: X64Asm&, src: u32, dst: u32, accum_sad: bool) {

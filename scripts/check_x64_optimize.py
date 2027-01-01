@@ -629,6 +629,57 @@ EDGE = f"""(module (memory (export "memory") 1 1) (data (i32.const 0) "{''.join(
             f'(func (export "from{n}") (param i32) (result i64) (memory.copy (i32.const 65420) (local.get 0) (i32.const {n})) (i64.const 0))' for n in SIZES)})"""
 
 
+# Every size of load and store, alone and after another one of the same address that reaches less or further.
+ACCESS_LOADS = [(f"{t}.load{w}", t, size) for t, w, size in (
+    ("i32", "", 4), ("i32", "8_s", 1), ("i32", "8_u", 1), ("i32", "16_s", 2), ("i32", "16_u", 2), ("i64", "", 8), ("i64", "8_u", 1), ("i64", "16_s", 2),
+    ("i64", "32_u", 4), ("f32", "", 4), ("f64", "", 8), ("v128", "", 16), ("v128", "8x8_s", 8), ("v128", "16x4_u", 8), ("v128", "32x2_s", 8),
+    ("v128", "8_splat", 1), ("v128", "16_splat", 2), ("v128", "32_splat", 4), ("v128", "64_splat", 8), ("v128", "32_zero", 4), ("v128", "64_zero", 8))]
+ACCESS_STORES = [("i32.store", "i32", 4), ("i32.store8", "i32", 1), ("i32.store16", "i32", 2), ("i64.store", "i64", 8), ("i64.store32", "i64", 4), ("f32.store", "f32", 4),
+                 ("f64.store", "f64", 8), ("v128.store", "v128", 16)]
+OFFSETS = [0, 1, 40, 65535, 2**31 - 1, 2**31, 2**32 - 1]
+
+
+def accesses():
+    """A library with an export for each access, and for each the addresses around the last one that is valid."""
+    as_int = {"i32": "(i64.extend_i32_u {})", "i64": "{}", "f32": "(i64.extend_i32_u (i32.reinterpret_f32 {}))", "f64": "(i64.reinterpret_f64 {})",
+              "v128": "(i64.xor (i64x2.extract_lane 0 (local.tee 1 {})) (i64x2.extract_lane 1 (local.get 1)))"}
+    number = {"i32": "(i32.const 77)", "i64": "(i64.const 78)", "f32": "(f32.const 7.5)", "f64": "(f64.const 8.5)", "v128": "(v128.const i64x2 79 80)"}
+    exports, calls = [], []
+
+    def add(size, offset, body, value="(i64.const 1)"):
+        name = f"a{len(exports)}"
+        exports.append(f'(func (export "{name}") (param i32) (result i64) (local v128) {body} {value})')
+        end = 2**17 - offset - size
+        calls.extend((name.encode(), at % 2**32) for at in {end - 1, end, end + 1, -1, -size, -offset, 2**31, 0})
+
+    for offset in OFFSETS:
+        for op, t, size in ACCESS_LOADS:
+            add(size, offset, "", as_int[t].format(f"({op} offset={offset} (local.get 0))"))
+        for op, t, size in ACCESS_STORES:
+            add(size, offset, f"({op} offset={offset} (local.get 0) {number[t]})")
+        for k, size in enumerate((1, 2, 4, 8)):
+            lane = f"lane offset={offset} {15 >> k} (local.get 0) (v128.const i64x2 81 82)"
+            add(size, offset, "", as_int["v128"].format(f"(v128.load{8 * size}_{lane})"))
+            add(size, offset, f"(v128.store{8 * size}_{lane})")
+    for first, second in ((0, 8), (8, 0), (4, 5), (0, 65528), (16, 16)):
+        for between in ("", "(i32.store (i32.const 64) (i32.const 5))", "(global.set $g (i64.const 9))", "(drop (memory.grow (i32.const 0)))"):
+            load = lambda offset: f"(i64.load offset={offset} (local.get 0))"
+            add(8, max(first, second), f"(local.set 1 (i64x2.splat {load(first)})) {between}", f"(i64.add (i64x2.extract_lane 0 (local.get 1)) {load(second)})")
+            add(8, max(first, second), f"(i64.store offset={first} (local.get 0) (i64.const 3)) {between} (i64.store offset={second} (local.get 0) (i64.const 4))")
+            add(8, max(first, second), f"(drop {load(first)}) {between} (if (i32.and (local.get 0) (i32.const 1)) (then (drop {load(second)})))")
+    state = """(func (export "state") (param i32) (result i64) (local $at i32) (local $h i64) (local.set $h (global.get $g))
+      (loop $next (local.set $h (i64.add (i64.mul (local.get $h) (i64.const 31)) (i64.load (local.get $at))))
+        (br_if $next (i32.lt_u (local.tee $at (i32.add (local.get $at) (i32.const 8))) (i32.const 131072))))
+      (local.get $h))
+      (func (export "grow") (param i32) (result i64) (i64.extend_i32_u (memory.grow (local.get 0))))"""
+    return f'(module (memory (export "memory") 1 3) (global $g (mut i64) (i64.const 0)) {state} {" ".join(exports)})', calls
+
+
+def large(source):
+    """The same library above the size from which its functions are compiled in parallel, a part of them with more optimizations."""
+    return f'{source.rstrip().removesuffix(")")} (@custom "pad" "{"p" * 65536}"))'
+
+
 LEAF = "(select (f64.mul (local.get 0) (f64.const 1.5)) (f64.sub (local.get 1) (local.get 2)) (f64.lt (local.get 1) (local.get 2)))"
 FAR = 9000
 
@@ -707,11 +758,12 @@ def check_libraries(args, directory):
         whole = ["--guard-pages", "--target-cpu", targets[-1], "--whole-program"]
         # The run that counts blocks comes before the build that uses its counts.
         builds = [("c", "c", ["--c-opt", "O1"])] + [(cpu, "x64", ["--guard-pages", "--target-cpu", cpu]) for cpu in targets]
+        builds += [(f"{size}checks", "x64", ["--target-cpu", targets[seed % len(targets)]]) for size in ("", "large-")] + [("large-guards", "x64", ["--guard-pages"])]
         builds += [("counting", "x64", [*whole, "--count-blocks", counts]), ("counted", "x64", [*whole, "--block-counts", counts])]
         for name, backend, options in builds:
             opened = []
             host = host_for(opened)
-            api, context = open_library(args.aot, directory, f"s{seed}-{name}", source, backend, options, host, "--whole-program" not in options)
+            api, context = open_library(args.aot, directory, f"s{seed}-{name}", large(source) if "large" in name else source, backend, options, host, "--whole-program" not in options)
             opened.append(api)
             results = []
             for number in range(3 * args.functions):
@@ -735,10 +787,11 @@ def check_libraries(args, directory):
         return
     counts = directory / "deep.counts"
     for name, cpu, options in [(cpu, cpu, []) for cpu in targets] + [
+            ("checks", targets[-1], ["checks"]), ("large", targets[-1], ["large"]), ("large-checks", targets[-1], ["large", "checks"]),
             ("counting", targets[-1], ["--whole-program", "--count-blocks", counts]),
             ("counted", targets[-1], ["--whole-program", "--block-counts", counts])]:
-        api, context = open_library(args.aot, directory, f"deep-{name}", DEEP, "x64",
-                                    ["--guard-pages", "--target-cpu", cpu, *options], cached=not options)
+        api, context = open_library(args.aot, directory, f"deep-{name}", large(DEEP) if "large" in options else DEEP, "x64",
+                                    ["--target-cpu", cpu, *([] if "checks" in options else ["--guard-pages"]), *(o for o in options if o not in ("large", "checks"))], cached=not options)
         old, reference = open_library(args.aot, directory, "deep-c", DEEP, "c", [])
         for export in (b"plain", b"large", b"table") * 3:
             actual, want = call_export(api, context, export, 1), call_export(old, reference, export, 1)
@@ -749,15 +802,29 @@ def check_libraries(args, directory):
         old.wtime_aot_drop(reference)
         outcomes = []
         for api, context in ((open_library(args.aot, directory, f"edge-{cpu}", EDGE, "x64", ["--guard-pages", "--target-cpu", cpu])),
+                             open_library(args.aot, directory, f"edge-checks-{cpu}", EDGE, "x64", ["--target-cpu", cpu]),
+                             open_library(args.aot, directory, f"edge-large-{cpu}", large(EDGE), "x64", ["--target-cpu", cpu]),
+                             open_library(args.aot, directory, f"edge-guards-{cpu}", large(EDGE), "x64", ["--guard-pages", "--target-cpu", cpu]),
                              open_library(args.aot, directory, "edge-c", EDGE, "c", [])):
             outcomes.append([call_export(api, context, name, value) for n in SIZES for kind in ("copy", "fill", "from")
                              for at in range(65536 - n - 1, 65537) for name, value in ((f"{kind}{n}".encode(), at), (b"state", 0))])
             api.wtime_aot_drop(context)
-        assert outcomes[0] == outcomes[1], f"copies and fills across the end of memory differ for {cpu}"
+        assert all(outcome == outcomes[0] for outcome in outcomes), f"copies and fills across the end of memory differ for {cpu}"
+    source, calls = accesses()
+    want = None
+    for name, backend, options in [("c", "c", [])] + [(f"{cpu}-{kind}", "x64", ["--target-cpu", cpu, *flags])
+                                                      for cpu in targets for kind, flags in (("checks", []), ("large-checks", []), ("large-guards", ["--guard-pages"]))]:
+        api, context = open_library(args.aot, directory, f"access-{name}", large(source) if "large" in name else source, backend, options)
+        assert call_export(api, context, b"grow", 1) == (0, 1)
+        results = [(call_export(api, context, name, value), call_export(api, context, b"state", 0) if k % 16 == 0 else 0) for k, (name, value) in enumerate(calls)]
+        api.wtime_aot_drop(context)
+        want = want or results
+        for call, got, expected in zip(calls, results, want):
+            assert got == expected, f"access {call} for {name}: {got} instead of {expected}"
     for n, source in enumerate(shapes()):
         want = None
-        for name, backend, options in [("c", "c", ["--c-opt", "O0"])] + [(cpu, "x64", ["--guard-pages", "--target-cpu", cpu]) for cpu in targets]:
-            api, context = open_library(args.aot, directory, f"shape{n}-{name}", source, backend, options)
+        for name, backend, options in [("c", "c", ["--c-opt", "O0"])] + [(cpu, "x64", ["--guard-pages", "--target-cpu", cpu]) for cpu in targets] + [("checks", "x64", []), ("large", "x64", [])]:
+            api, context = open_library(args.aot, directory, f"shape{n}-{name}", large(source) if name == "large" else source, backend, options)
             results = [call_export(api, context, b"f", value) for value in (0, 1, 3, 6, 65000)]
             api.wtime_aot_drop(context)
             want = want or results

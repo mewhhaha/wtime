@@ -74,7 +74,7 @@ fn sink_writes(s: const Ssa&, v: i64) -> bool {
 
 // Whether something outside of the function can see that an instruction was reached.
 fn sink_shows(s: const Ssa&, op: u16) -> bool {
-    return op == SO_CALL || op == SO_CAS || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op == 0x24 || op == 0x40 || op == 0xFC0A || op == 0xFC0B
+    return op == SO_CALL || op == SO_CAS || op == SO_CHECK && !s.exact || op == SO_COPY || op == SO_CLEAR || op == 0x24 || op == 0x40 || op == 0xFC0A || op == 0xFC0B
         || ssa_stores(op) || ssa_can_trap(op) || ssa_lane_loads(op);
 }
 

@@ -55,7 +55,7 @@ const SO_LEA: u16 = 14;    // a + b << scale + imm
 const SO_SELECT: u16 = 15; // a if c is not zero, else b
 const SO_FMIN: u16 = 16;   // a if a < b, else b
 const SO_FMAX: u16 = 17;   // a if a > b, else b
-const SO_CHECK: u16 = 18;  // stops the program unless a is below the length of memory
+const SO_CHECK: u16 = 18;  // stops the program unless a is below the length of memory, or with scale 1 not above it
 const SO_CLEAR: u16 = 19;  // makes c bytes at index a zero, 4 to 128
 const SO_SWAP: u16 = 20;   // a with its bytes in reverse order, or the lower four of them if zero is set
 const SO_RECORD: u16 = 22; // the address of a part of `tables`, minus c. The upper half of imm is its start, the lower one its length
@@ -186,6 +186,7 @@ root struct Ssa {
     tries: i64 = 0,            // left for the search for the bounds of a number
     guarded: bool = false,     // accesses to memory can trap
     library: bool = false,     // functions share the registers as libraries do
+    exact: bool = false,       // there are no guard pages, so the end of each access is compared with the length of memory
     wide_abi: bool = false,    // RSI and R10 are volatile (library or free_r13_r14)
     six_abi: bool = false,     // RSI is volatile, R10+R13 are preserved (free_r13 -> 6 vol / 6 pres)
     checks: bool = false,      // addresses need a comparison with the length of memory first
@@ -2006,6 +2007,7 @@ fn ssa_root(s: const Ssa&, address: i64) -> i64, i64 {
 // Stops the program if an address is not below the length of memory. The pages behind that length cannot be accessed, so
 // they catch what lies up to MEM64_GUARD_TAIL above an address that passed.
 recursive fn ssa_check(s: Ssa&, address: i64, offset: u64, size: i64) {
+    if s.exact { ssa_check_end(s, address, (offset as! i64) + size); return; }
     if !s.checks { return; }
     if offset >= 1 << 62 { s.failed = true; return; }
     if offset + size as u64 > MEM64_GUARD_TAIL {
@@ -2047,6 +2049,40 @@ recursive fn ssa_check(s: Ssa&, address: i64, offset: u64, size: i64) {
     }
     if ssa_low_memory(s, address, reach) { return; }
     let v = ssa_add_value(s, SsaValue { op: SO_CHECK, a: address as! i32, imm: above as! u64, stamp: s.values[root].checked, .. });
+    s.values[root].checked = v as! i32;
+}
+
+const CHECK_NEAR: i64 = 64; // the most values between two checks that become one
+
+// Stops the program if an access of a library without guard pages goes beyond memory. The address has 32 bits, so the end
+// does not wrap around. Memory only grows, so what passed once passes again.
+fn ssa_check_end(s: Ssa&, address: i64, reach: i64) {
+    let root = ssa_wrap(s, address);
+    var k = s.values[root].checked;
+    while k >= 0 {
+        let known = s.values[k];
+        if known.imm as! i64 >= reach && ssa_dominates(s, known.bb, s.current) { return; }
+        k = known.stamp;
+    }
+    s.tries = SSA_BOUND_STEPS;
+    let x = ssa_known(s, s.current, root, 4);
+    if x.lo >= 0 && x.hi + reach <= s.least as! i64 { return; }
+    // If the last one of the same address is so near that nothing could be seen in between, it checks for both.
+    let last = s.values[root].checked as i64;
+    if last >= 0 && s.values[last].bb as i64 == s.current && s.values.len - last <= CHECK_NEAR && ssa_fits(reach) {
+        var seen = false;
+        for i in last + 1..s.values.len { if sink_shows(s, s.values[i].op) { seen = true; break; } }
+        if !seen {
+            s.values[last].imm = reach as! u64;
+            s.values[s.values[s.values[last].a].b].imm = reach as! u64;
+            return;
+        }
+    }
+    // Both have a value of their own, so that the distance can change.
+    let more = s.values.len;
+    s.values.push(SsaValue { op: SO_CONST, ty: ST_INT, zero: reach >> 32 == 0, imm: reach as! u64, bb: s.current as! i32, .. });
+    let end = ssa_add_value(s, SsaValue { op: 0x7C, ty: ST_INT, a: root as! i32, b: more as! i32, .. });
+    let v = ssa_add_value(s, SsaValue { op: SO_CHECK, scale: 1, a: end as! i32, imm: reach as! u64, stamp: s.values[root].checked, .. });
     s.values[root].checked = v as! i32;
 }
 
@@ -2176,7 +2212,7 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
     if ssa_lane_loads(op) {
         let v = ssa_pop(s);
         let address = ssa_pop(s);
-        ssa_check(s, address, ins.u64_val, 8);
+        ssa_check(s, address, ins.u64_val, 1 << ((op - 0xFD54) as u32));
         let at = ssa_address(s, address, ins.u64_val);
         s.stack.push(ssa_add_value(s, SsaValue { op: op, ty: ST_V128, scale: at.scale, a: at.index as! i32, b: at.disp as! i32, c: v as! i32, imm: ins.aux as u64, .. }));
         return;
@@ -2184,7 +2220,7 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
     if op >= 0xFD58 && op <= 0xFD5B {
         let v = ssa_pop(s);
         let address = ssa_pop(s);
-        ssa_check(s, address, ins.u64_val, 8);
+        ssa_check(s, address, ins.u64_val, ssa_store_size(op));
         let at = ssa_address(s, address, ins.u64_val);
         let _ = ssa_add_value(s, SsaValue { op: op, scale: at.scale, a: at.index as! i32, b: at.disp as! i32, c: v as! i32, imm: ins.aux as u64, .. });
         ssa_forget(s, at, ssa_store_size(op));
@@ -2803,7 +2839,7 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
     ssa_find_live(s, m);
     s.pred_live.clear();
     s.pred_live.resize(s.pred_pool.len, false);
-    if s.guarded && x64_counts.len == 0 && s.order.len * s.locals > SSA_SIZE { s.failed = true; return; }
+    if (s.guarded || s.exact) && x64_counts.len == 0 && s.order.len * s.locals > SSA_SIZE { s.failed = true; return; }
     for bi in 0..s.order.len {
         if s.failed { return; }
         let b = s.order[bi];

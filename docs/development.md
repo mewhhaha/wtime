@@ -353,10 +353,10 @@ vector, and stores of single 32- and 64-bit lanes, into lane loads and stores. T
 [vector tests](../scripts/check_x64_vectors.py) compare random vector programs,
 including those that trap, with the C backend at each CPU level.
 
-In standalone x64 executables with one memory, and in x64 libraries with `--guard-pages`, one memory and no
-imports, a function first becomes a [graph of blocks and values](../src/aot/x64_ssa.goose)
-where each value is computed once. To keep compile times low, executables use this
-generator only for functions with a loop and for long ones without calls. With
+In standalone x64 executables, in x64 libraries with `--guard-pages` and in those from modules of 64 KiB and
+more, with one memory that is not imported, a function first becomes a
+[graph of blocks and values](../src/aot/x64_ssa.goose) where each value is computed once. To keep compile
+times low, executables use this generator only for functions with a loop and for long ones without calls. With
 `--whole-program` it also takes the functions that a loop calls, and with `--optimize`
 all of them. Equal computations, repeated loads and
 decided branches disappear while it is built. So do memory checks and branches that
@@ -377,8 +377,13 @@ writes the instructions, with the blocks in an order that needs few jumps on
 the frequent ways. The frequencies are estimates, or [counts of a run](../src/aot/x64_counts.goose),
 which instructions carry with them while functions are inlined and rewritten. If a function can return without a call, it saves
 registers only on the paths that need them. Both generators share one register convention, so
-each can call functions of the other. Libraries from modules of 64 KiB and more
-are split between workers and use only the other generator, unless `--whole-program` is given.
+each can call functions of the other. In libraries from modules of 64 KiB and more, `x64_pick_called` estimates from
+the calls in the module how often each function runs. The busiest for their size go through this generator,
+until `CALLED_SHARE` percent of the code or `CALLED_BYTES` are used up, and then those with the busiest loops.
+Without `--guard-pages` each access first compares its end with the length of memory. One comparison serves
+several accesses of the same address, if nothing happens between them that could be seen from outside.
+Functions whose loops the other generator turns into vector code with R13 and R14 (`x64_replaces_more`) stay with it
+and get both registers at their entry (`x64_hold_registers`).
 In executables from modules of more than 256 KiB, `x64_pick_busy` picks the functions whose loops have the
 most code for each call in them, until `BUSY_BLOCKS` is used up, so that the time this takes does not grow with
 the module. Calls that end in `unreachable`, as after a failed check, do not count. The other generator also keeps the functions
