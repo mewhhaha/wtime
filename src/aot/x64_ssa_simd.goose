@@ -935,7 +935,7 @@ fn ssa_emit_simd_stack(s: Ssa&, a: X64Asm&, v: i64) {
     a.vex = vex;
 }
 
-fn ssa_emit_select(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+fn ssa_emit_select(s: Ssa&, a: X64Asm&, v: i64, pos: i64, fwd: const SsaFwd&) {
     let x = s.values[v];
     let cond = s.values[x.c];
     if x.ty != ST_INT && ssa_blends(s, v, a.isa) {
@@ -958,16 +958,18 @@ fn ssa_emit_select(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let first = if swapped { x.a } else { x.b };
     let other = if swapped { x.b } else { x.a };
     let to = ssa_loc(s, v, pos + 1);
-    let from = ssa_loc(s, first, pos);
+    let from = if x.ty == ST_INT { ssa_fwd_loc(s, fwd, first, pos) } else { ssa_loc(s, first, pos) };
     if x.ty == ST_INT && !ssa_is_gpr(to) || x.ty != ST_INT && !ssa_is_xmm(to) { s.failed = true; return; }
     if from != to { ssa_move(s, a, SsaMove { from: from, to: to, value: first, result: v, .. }); }
-    var cc = ssa_condition(s, a, x.c, pos);
+    var sfwd = fwd;
+    if from != to && ssa_is_gpr(to) { ssa_fwd_set_reg(sfwd, to, -1, false); }
+    var cc = ssa_condition(s, a, x.c, pos, sfwd);
     // Lowering chose the order so that both kinds of equality end up as `not equal or unordered`.
     let parity = cc == 0xFE || cc == 0xFD;
     if parity { cc = CC_NE; } else if swapped { cc = cc ^ 1; }
     if x.ty == ST_INT {
         let d = to as! u8;
-        let l = ssa_loc(s, other, pos);
+        let l = ssa_fwd_loc(s, sfwd, other, pos);
         let wide = !x.zero;
         for i in 0..2 {
             if i == 1 && !parity { break; }
