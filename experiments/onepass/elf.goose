@@ -524,6 +524,8 @@ fn image(base: i64) {
             // The part before gets zeros up to this page.
             let s .= segments[segments.len - 1];
             s.size = ((base + d.dest) & -4096) - s.address;
+            // All of its first page is seen, so nothing else may be there.
+            at = file_place(0);
             at = file_place(base + d.dest);
             segments.push(Segment { address: base + d.dest, start: at, len: 0, size: 0, flags: 6 });
         } else {

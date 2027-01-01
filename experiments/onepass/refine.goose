@@ -151,3 +151,132 @@ fn split_branches() {
         }
     }
 }
+
+// Two paths that only choose a value become one that picks it: without a jump
+// nothing can be guessed wrong.
+fn join_choices() {
+    for j in blocks.len {
+        let to .= blocks[j];
+        if to.preds != 2 || to.cold || to.phis == 0 || loops[to.loop_id].header == j { continue; }
+        var phi: i64 = 0; var v: i64 = to.phis; var n: i64 = 0;
+        while v != 0 { if uses[v] > 0 { phi = v; n += 1; } v = ins[v].next; }
+        if n != 1 || is_float(phi) || (to.cond == phi && uses[phi] == 1 && to.first == 0) { continue; } // the last is for split_branches
+        // The block with the branch, and the edges on its two ways.
+        let x: i64 = to.edges; let y: i64 = edges[x].next;
+        if y == 0 || edges[y].next != 0 { continue; }
+        let b = chooser(x); let b2 = chooser(y);
+        if b < 0 || b != b2 { continue; }
+        let from .= blocks[b];
+        if from.term != BR || from.via != 0 || from.loop_id != to.loop_id || edges[from.e0].to == edges[from.e1].to { continue; }
+        let c .= ins[from.cond];
+        // Tests in several parts need several jumps.
+        if (c.op >= 0x5b && c.op <= 0x66) || c.op == THREW || ((c.op == 0x71 || c.op == 0x72) && ins[c.a].bits <= 1 && ins[c.b].bits <= 1) { continue; }
+        let first = if edges[from.e0].to == j { from.e0 == x } else { edges[from.e0].to == edges[x].from };
+        let p .= ins[phi];
+        let t = phi_ops[p.imm + edges[if first { x } else { y }].idx]; let f = phi_ops[p.imm + edges[if first { y } else { x }].idx];
+        if to.phis == phi { to.phis = p.next; } else { v = to.phis; while ins[v].next != phi { v = ins[v].next; } ins[v].next = p.next; }
+        p.op = SELECT as! u16; p.a = t; p.b = f; p.c = from.cond; p.imm = 0; p.bb = b as! u32;
+        for e in [x, y] {
+            let m: i64 = edges[e].from;
+            if m == b { continue; }
+            v = blocks[m].first;
+            while v != 0 { let next: i64 = ins[v].next; ins[v].bb = b as! u32; append(b, v); v = next; }
+            blocks[m].first = 0; blocks[m].preds = 0;
+        }
+        append(b, phi);
+        edges[x].from = b as! u32; edges[x].next = 0;
+        from.term = JMP as! u8; from.cond = 0; from.e0 = x as! u32; from.e1 = 0;
+        to.preds = 1;
+    }
+}
+fn cheap(v: i64) -> bool {
+    let op: i64 = ins[v].op;
+    return !is_float(v) && (op == 0x6a || op == 0x6b || (op >= 0x71 && op <= 0x76) || op == 0x7c || op == 0x7d || (op >= 0x83 && op <= 0x88) || op == 0xa7 || op == 0xac || op == 0xad);
+}
+// Where an edge comes from, before a block that does little.
+fn chooser(e: i64) -> i64 {
+    let b: i64 = edges[e].from; let x .= blocks[b];
+    if x.term == BR { return b; }
+    if x.term != JMP || x.phis != 0 || x.preds != 1 || x.via != 0 { return -1; }
+    // One or two steps cost less than a wrong guess.
+    var v: i64 = x.first;
+    for _ in 2 { if v == 0 { break; } if !cheap(v) { return -1; } v = ins[v].next; }
+    if v != 0 { return -1; }
+    return x.idom;
+}
+
+// Where a loop computes base + i * size in each round, a value of its own goes
+// along with i instead, by the size of a step.
+fn count_along() {
+    if loops.len == 1 { return; }
+    let n = ins.len;
+    for v in n {
+        if ins[v].op != 0x7c || uses[v] == 0 { continue; }
+        for k in 2 {
+            let m: i64 = if k == 0 { ins[v].a } else { ins[v].b };
+            if (ins[m].op == 0x7e || (ins[m].op == 0x86 && ins[ins[m].b].imm > 3)) && is_const(ins[m].b) && along(v, m, if k == 0 { ins[v].b } else { ins[v].a }) { break; }
+        }
+    }
+}
+fn along(v: i64, m: i64, base: i64) -> bool {
+    let i: i64 = ins[m].a; let head: i64 = ins[i].bb; let l: i64 = blocks[head].loop_id;
+    if ins[i].op != PHI || l == 0 || loops[l].header != head || uses[m] > 2 || !(is_const(base) || ins[base].bb < head) { return false; }
+    let size = if ins[m].op == 0x86 { 1 << ins[ins[m].b].imm } else { ins[ins[m].b].imm };
+    let first = ins[i].imm; let count: i64 = blocks[head].preds;
+    var e: i64 = loops[l].edges;
+    for j in 1..count {
+        let q: i64 = phi_ops[first + j];
+        if q != i && (ins[q].op != 0x7c || ins[q].a != i || !is_const(ins[q].b)) { return false; }
+        // Only what every round computes.
+        var b: i64 = edges[e].from;
+        for _ in 64 { if b <= ins[v].bb { break; } b = blocks[b].idom; }
+        if b != ins[v].bb { return false; }
+        e = edges[e].next;
+    }
+    // From here on v is the value that goes along.
+    let w .= blocks[ins[v].bb];
+    if w.first == v { w.first = ins[v].next; if w.last == v { w.last = 0; } }
+    else {
+        var x: i64 = w.first;
+        while ins[x].next != v { x = ins[x].next; }
+        ins[x].next = ins[v].next;
+        if w.last == v { w.last = x as! u32; }
+    }
+    let pre: i64 = loops[l].pre;
+    let start = made(pre, 0x7c, made(pre, 0x7e, phi_ops[first], number(size)), base);
+    uses[m] -= 1; uses[base] -= 1; uses[start] += 1;
+    let x .= ins[v];
+    x.op = PHI as! u16; x.a = start as! u32; x.b = 0; x.bits = 64; x.bb = head as! u32; x.next = 0; x.imm = phi_ops.len;
+    ins[blocks[head].last_phi].next = v as! u32; blocks[head].last_phi = v as! u32;
+    phi_ops.push(start as! u32);
+    for j in 1..count {
+        let q: i64 = phi_ops[first + j];
+        var next = v;
+        if q != i {
+            var same: i64 = 1;
+            while phi_ops[first + same] != q { same += 1; }
+            if same < j { next = phi_ops[ins[v].imm + same]; }
+            else {
+                let step = number(ins[ins[q].b].imm * size);
+                uses[v] += 1; uses[step] += 1;
+                next = mk(0x7c, I64, 64, v, step, 0, 0, ins[q].bb);
+                let b .= blocks[ins[q].bb];
+                ins[next].next = ins[q].next; ins[q].next = next as! u32;
+                if b.last == q { b.last = next as! u32; }
+            }
+        }
+        uses[next] += 1;
+        phi_ops.push(next as! u32);
+    }
+    return true;
+}
+fn number(v: i64) -> i64 { return gvn_find(CONST, I64, 64, 0, 0, 0, v); }
+// A value at the end of a block, or the constant it is.
+fn made(b: i64, op: i64, x: i64, y: i64) -> i64 {
+    if is_const(x) && is_const(y) { return number(if op == 0x7c { ins[x].imm + ins[y].imm } else { ins[x].imm * ins[y].imm }); }
+    if (is_const(x) && ins[x].imm == 0) { return if op == 0x7c { y } else { x }; }
+    uses[x] += 1; uses[y] += 1;
+    let v = mk(op, I64, 64, x, y, 0, 0, b);
+    append(b, v);
+    return v;
+}

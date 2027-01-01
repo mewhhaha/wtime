@@ -418,6 +418,7 @@ fn address(value: i64, offset: i64, bytes: i64) -> Place {
         off = 0;
     }
     if is_const(v) { return Place { base: v, index: 0, imm: off, key: v, offset: off }; }
+    let whole = v; let more = off;
     // The address is right, so its parts can be anything.
     if ins[v].op == 0x7c && is_const(ins[v].b) && fits32(off + ins[ins[v].b].imm) {
         off += ins[ins[v].b].imm;
@@ -425,8 +426,9 @@ fn address(value: i64, offset: i64, bytes: i64) -> Place {
     }
     var base = v; var index: i64 = 0; var scale: i64 = 0;
     let x .= ins[v];
-    if was_checked(v) {} // it is in a register for that
-    else if x.op == 0x7c && !is_const(x.b) {
+    // What was compared is in a register.
+    if was_checked(whole) { return Place { base: whole, index: 0, imm: more, key: v, offset: off }; }
+    if x.op == 0x7c && !is_const(x.b) {
         // The part from outside of the loop is the base.
         let head: i64 = loops[cur_loop].header;
         if cur_loop != 0 && x.bb >= head {
@@ -467,6 +469,97 @@ fn store(op: i64, value: i64, offset: i64, what: i64) {
         else if (op == 0x3a || op == 0x3c) && ins[what].bits <= 8 { op - 0x3a + 0x2d - (if op == 0x3c { -2 } else { 0 }) }
         else { 0 };
     if full != 0 { cache_put(a.key, a.offset, full, what); }
+}
+
+// A number that the program puts together from bytes, in one or the other
+// order, is read at once. The reads of its parts go away.
+struct Bytes { load: u32, at: i32, size: u8, swapped: bool, address: u32, offset: i64 }
+var whole_of: Bytes[>..] = [];
+recursive fn bytes_in(v: i64, shift: i64) -> bool {
+    let x .= ins[v]; let o: i64 = x.op;
+    if o == 0x72 || o == 0x84 { return bytes_in(x.a, shift) && bytes_in(x.b, shift); }
+    if (o == 0x74 || o == 0x86) && is_const(x.b) { return bytes_in(x.a, shift + ins[x.b].imm); }
+    if o == 0xad { return bytes_in(x.a, shift); }
+    var l = v; var swapped = false;
+    if o == BSWAP { l = x.a; swapped = true; }
+    else if (o == 0x76 || o == 0x88) && is_const(x.b) && ins[x.b].imm == 16 && ins[x.a].op == BSWAP && ins[ins[x.a].a].bits == 16 { l = ins[x.a].a; swapped = true; }
+    let op: i64 = ins[l].op;
+    let n: i64 = if op == 0x2d || op == 0x31 { 1 } else if op == 0x2f || op == 0x33 { 2 } else if op == 0x28 || op == 0x35 { 4 } else { 0 };
+    if n == 0 || swapped && o == BSWAP && n != 4 || (shift & 7) != 0 || whole_of.len == 8 { return false; }
+    // What is still in the cache is still in the memory.
+    var m = cache_mask;
+    while m != 0 {
+        let i = ctz(m as! u64);
+        m &= m - 1;
+        let c .= cache[i];
+        if c.value != l || c.op != op { continue; }
+        whole_of.push(Bytes { load: l as! u32, at: (shift >> 3) as! i32, size: n as! u8, swapped: swapped, address: c.address, offset: c.offset });
+        return true;
+    }
+    return false;
+}
+fn join_bytes(a: i64, b: i64, wide: bool) -> i64 {
+    whole_of.clear();
+    if !bytes_in(a, 0) || !bytes_in(b, 0) { return 0; }
+    var n: i64 = 0; var seen: i64 = 0; var low: i64 = 0;
+    for x, i in whole_of {
+        n += x.size;
+        seen |= ((1 << x.size) - 1) << x.at;
+        if x.offset < whole_of[low].offset { low = i; }
+    }
+    if (n != 2 && n != 4 && n != 8) || seen != (1 << n) - 1 || n > (if wide { 8 } else { 4 }) { return 0; }
+    let first = whole_of[low];
+    let swapped = first.at as i64 + first.size == n;
+    if !swapped && first.at != 0 { return 0; }
+    for x in whole_of {
+        let at: i64 = x.at; let size: i64 = x.size;
+        let place = if swapped { n - at - size } else { at };
+        if x.address != first.address || x.offset - first.offset != place || (size > 1 && x.swapped != swapped) { return 0; }
+    }
+    for x in whole_of { if !passes(x.load, false) { return 0; } }
+    for x in whole_of { let _ = passes(x.load, true); ins[x.load].b = QUIET as! u32; }
+    let op: i64 = if n == 8 { 0x29 } else if n == 4 { if wide && !swapped { 0x35 } else { 0x28 } } else if wide && !swapped { 0x33 } else { 0x2f };
+    let l = ins[first.load];
+    var r = cache_find(first.address, first.offset, op);
+    if r == 0 {
+        r = effect(op, if op == 0x28 || op == 0x2f { I32 } else { I64 }, n * 8, l.a, 0, l.c, l.imm);
+        cache_put(first.address, first.offset, op, r);
+    }
+    if !swapped { return r; }
+    r = gvn_find(BSWAP, if n == 8 { I64 } else { I32 }, if n == 8 { 64 } else { 32 }, r, 0, 0, 0);
+    if n == 2 { r = arith(15, false, r, iconst(I32, 16)); }
+    return if wide && n < 8 { convert(0xad, r) } else { r };
+}
+// Whether nothing happens between a load and here but tests that end the
+// program. Those paths get a read of their own, as it could be a wrong address.
+fn passes(l: i64, change: bool) -> bool {
+    var b = cur;
+    for _ in 8 {
+        var v: i64 = if b == ins[l].bb { ins[l].next } else { blocks[b].first };
+        for _ in 65 {
+            if v == 0 { break; }
+            let o: i64 = ins[v].op;
+            if !(o == CHECK || is_load(o) || o == SELECT || o == BSWAP || o == LOW || (o >= 0x45 && o <= 0x6c) || (o >= 0x71 && o <= 0x7e) || (o >= 0x83 && o <= 0xa7) || o == 0xac || o == 0xad || (o >= 0xb2 && o <= 0xc4)) { return false; }
+            v = ins[v].next;
+        }
+        if v != 0 { return false; }
+        if b == ins[l].bb { return true; }
+        let p: i64 = blocks[b].idom;
+        if blocks[b].preds != 1 || loops[blocks[b].loop_id].header == b || blocks[p].term != BR { return false; }
+        let t: i64 = edges[blocks[p].e0].to; let f: i64 = edges[blocks[p].e1].to;
+        let out = if t == b { f } else { t };
+        if !blocks[out].cold || blocks[out].preds != 1 { return false; }
+        if change {
+            let x = ins[l];
+            use(x.a); use(x.c);
+            let g = mk(x.op, x.ty, x.bits, x.a, 0, x.c, x.imm, out);
+            ins[g].next = blocks[out].first;
+            blocks[out].first = g as! u32;
+            if blocks[out].last == 0 { blocks[out].last = g as! u32; }
+        }
+        b = p;
+    }
+    return false;
 }
 
 fn cond_value(v: i64) -> i64, bool {
@@ -1056,7 +1149,10 @@ fn build(func: i64) {
                     let kk = if ins[x].bits < (if wide { 64 } else { 32 }) && ins[y].bits < (if wide { 64 } else { 32 }) { k | 1 } else { k };
                     let bits = if kk == 7 { ins[x].bits as i64 } else if kk == 9 { min(ins[x].bits as i64, ins[y].bits as i64) } else if wide { 64 } else { 32 };
                     push(effect(op - k + kk, if wide { I64 } else { I32 }, bits, x, y, 0, 0));
-                } else { push(arith(k, wide, x, y)); }
+                } else {
+                    let whole = if k == 11 { join_bytes(x, y, wide) } else { 0 };
+                    push(if whole != 0 { whole } else { arith(k, wide, x, y) });
+                }
             }
         }
         else if op == 0x04 { begin_if(); }
