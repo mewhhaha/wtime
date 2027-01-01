@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.60] - 2027-01-01
+
 ### Added
 
 - `wt_processors` for x86-64 programs returns how many processors the program may
@@ -32,9 +34,26 @@ All notable changes to `wtime` are documented in this file.
   access shows that it cannot trap. Fields that come from memory in one branch
   and are constants in the other become loads from an address that the branch
   chooses. Another 1% of the work of the TypeScript compiler.
+- The optimizing compiler for x64 knows which registers the functions of a
+  program change, so that fewer values are saved around calls, and uses two more
+  float registers. Small functions whose calls only lead to a trap or to rare
+  paths are inlined, as are those with up to 16 results.
+- In x64 programs, jump tables are behind the code of their function, and tests
+  that the value before already decides are left out.
+- A standalone x64 program says when it stops because of an atomic access at an
+  address that isn't a multiple of its size.
 
 ### Fixed
 
+- With `--optimize`, an x64 program without memory checks could read and write
+  wrong memory after it read a file or its input, or stop with an out of bounds
+  trap.
+- On x64, an exception from a `return_call` inside a `try_table` with a
+  `catch_all` was lost: the caller went on with a wrong result.
+- On x64, a value that is used again in a later round of an outer loop could
+  lose its register too early.
+- Text in the data of a WAT module is no longer taken for the names of the
+  module.
 - On x64, `--function-map` could put an imported function's entry just after
   its instructions. Profilers then charged samples in `wt_word_cas`, for
   example, to the previous function. Calls now enter the body directly
