@@ -20,6 +20,7 @@ const TAIL: i64 = 1; // in the bits of a call that ends its function
 const LOAD16: i64 = 0x27; const STORE16: i64 = 0x3f; // of a v128
 const SELECT: i64 = 0x1b; const CONST: i64 = 0x41;
 
+const QUIET: i64 = 1; // b of a load that isn't needed without users
 const JMP: i64 = 1; const BR: i64 = 2; const SWITCH: i64 = 3; const RET: i64 = 4; const TRAP: i64 = 5; const UNWIND: i64 = 6; // the last two end the function without a result
 
 struct Ins { op: u16, ty: u8, bits: u8, a: u32, b: u32, c: u32, next: u32, bb: u32, imm: i64 }

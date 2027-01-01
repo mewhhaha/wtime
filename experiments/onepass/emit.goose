@@ -60,7 +60,7 @@ fn jump_to(op: i64, target: i64) {
 fn jcc(c: i64, b: i64) { e((0x800f | (c << 8)) as! u64, 2); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
 fn jmp(b: i64) { e(0xe9, 1); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
 fn short(c: i64) -> i64 { e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 2); return at; }
-fn land(from: i64) { if at - from > 127 { fail("a short jump is too long"); } out[from - 1] = (at - from) as! u8; fresh_at = -1; zero_at = -1; }
+fn land(from: i64) { if at - from > 127 { fail("a short jump is too long"); } out[from - 1] = (at - from) as! u8; fresh_at = -1; zero_at = -1; cmp_at = -1; }
 
 // The next instruction reads one of the function's v128 constants.
 fn wide_pool(i: i64) {
@@ -141,7 +141,7 @@ fn guest(address: i64, offset: i64, scratch: i64) {
         let more = ins[ins[address].b].imm + offset;
         if fits32(more) { m_idx(R15, reg_of(ins[address].a, scratch), 0, more); return; }
     }
-    let r = reg_of(address, scratch);
+    let r = if fresh_at == at && where(address) == fresh_loc { fresh_reg } else { reg_of(address, scratch) };
     m_idx(R15, r, 0, offset);
 }
 // The memory operand of a load or store.
@@ -314,13 +314,15 @@ fn land_ends(from: i64, to: i64) {
     for i in from..to { let x: i64 = ends[i]; patch32(x - 4, at - x); }
     for i in to..ends.len { ends[from + i - to] = ends[i]; }
     ends.resize(ends.len - (to - from), 0);
-    zero_at = -1; fresh_at = -1;
+    zero_at = -1; fresh_at = -1; cmp_at = -1;
 }
 // Jumps to a block if c is as it says, and to the end of a branch for block 0.
 recursive fn jump_if(c: i64, truth: bool, to: i64) {
     if where(c) != FOLDED || !splits(c) {
         let k = flags(c);
+        let same = cmp_at == at;
         jcc(if truth { k } else { k ^ 1 }, to);
+        if same { cmp_at = at; }
         if to == 0 { jumps.pop(); ends.push(at as! u32); }
         return;
     }
@@ -338,14 +340,16 @@ fn flags(c: i64) -> i64 {
     if op == THREW { return B; }
     if where(c) == FOLDED && is_and(op) { return test_and(c); }
     if where(c) != FOLDED && !is_const(c) || !is_compare(op) {
-        let r = reg_of(c, RAX);
-        test(1, r);
+        if in_slot(c) { loc_mem(where(c)); alu_mi(1, 7, 0); } else { test(1, reg_of(c, RAX)); }
         return NZ;
     }
     return compare_flags(c);
 }
-fn compare_flags(c: i64) -> i64 {
-    let op: i64 = ins[c].op; let a: i64 = ins[c].a; let b: i64 = ins[c].b;
+// The instruction before this one, or before the jump here, compared these.
+var cmp_at: i64 = 0; var cmp_a: i64 = 0; var cmp_b: i64 = 0; var cmp_w: i64 = 0;
+fn in_slot(v: i64) -> bool { let h = where(v); return h >= 32 && !(fresh_at == at && fresh_loc == h); }
+fn compare_flags(v: i64) -> i64 {
+    let op: i64 = ins[v].op; let a: i64 = ins[v].a; let b: i64 = ins[v].b;
     if op >= 0x5b {
         let double = op >= 0x61;
         let k = op - (if double { 0x61 } else { 0x5b });
@@ -380,9 +384,17 @@ fn compare_flags(c: i64) -> i64 {
         if l == 0x2d || l == 0x31 { rm(0, 0x80, 7); e(v as! u64, 1); } else { alu_mi(w, 7, v); }
         return int_cond(k);
     }
-    let x = reg_of(a, RAX);
-    if b == 0 || (is_const(b) && ins[b].imm == 0) { if k <= 2 { test(w, x); } else { rr(w, 0x85, x, x); } return int_cond(k); }
-    alu_rv(w, 7, x, b);
+    if cmp_at == at && cmp_a == a && cmp_b == b && cmp_w == w { return int_cond(k); }
+    let c = if b == 0 { 0 } else if wide { ins[b].imm } else { sext32(ins[b].imm) };
+    let fixed = b == 0 || (is_const(b) && fits32(c));
+    if !is_const(a) && in_slot(a) && (fixed || (!is_const(b) && is_reg(b))) {
+        loc_mem(where(a));
+        if fixed { alu_mi(w, 7, c); } else { rm(w, 0x39, where(b)); }
+    } else {
+        let x = reg_of(a, RAX);
+        if fixed && c == 0 { if k <= 2 { test(w, x); } else { rr(w, 0x85, x, x); } } else { alu_rv(w, 7, x, b); }
+    }
+    cmp_at = at; cmp_a = a; cmp_b = b; cmp_w = w;
     return int_cond(k);
 }
 
@@ -529,6 +541,17 @@ fn emit_int(v: i64, op: i64) {
         return;
     }
     if k == 3 {
+        if ins[v].c != 0 {
+            let inner = is_const(ins[a].b);
+            var q: i64 = if inner { b } else { ins[a].b };
+            let c: i64 = if inner { ins[a].b } else { b };
+            var s: i64 = 0;
+            if where(q) == FOLDED { s = ins[ins[q].b].imm; q = ins[q].a; }
+            let y = reg_of(q, RCX); let x = reg_of(ins[a].a, RAX);
+            m_idx(x, y, s, ins[c].imm); rm(1, 0x8d, d);
+            done(v, d);
+            return;
+        }
         if where(b) == FOLDED && ins[b].op == (if wide { 0x86 } else { 0x74 }) {
             let s = ins[ins[b].b].imm;
             let y = reg_of(ins[b].a, RCX);
@@ -552,6 +575,7 @@ fn emit_int(v: i64, op: i64) {
                 let x = reg_of(a, RAX);
                 vrr(3, 3, w, 0xf0, d, 0, x);
                 e((if k == 16 { (if wide { 64 } else { 32 }) - s } else { s }) as! u64, 1);
+            } else if where(a) == FOLDED { into(d, ins[a].a); rr(0, 0xc1 | P66, 0, d); e(8, 1);
             } else {
                 into(d, a);
                 let sub: i64 = if k == 13 { 4 } else if k == 14 { 7 } else { 5 };
@@ -1112,13 +1136,17 @@ fn emit_convert(v: i64, op: i64) {
         let k = op - (if double { 0xb7 } else { 0xb2 });
         let pp = fcode(double);
         let x = reg_of(a, RAX);
-        fconst(XTMP, F64, 0);
-        if k == 0 { vrr(1, pp, 0, 0x2a, d - 16, XTMP - 16, x); }
-        else if k <= 2 || ins[a].bits < 64 { vrr(1, pp, 1, 0x2a, d - 16, XTMP - 16, x); }
+        // The rest of the result comes from a register that nothing here writes.
+        var rest: i64 = 16;
+        while rest < XTMP && ((used_regs >> rest) & 1) != 0 { rest += 1; }
+        if rest >= XTMP2 { fconst(XTMP, F64, 0); rest = XTMP; }
+        rest -= 16;
+        if k == 0 { vrr(1, pp, 0, 0x2a, d - 16, rest, x); }
+        else if k <= 2 || ins[a].bits < 64 { vrr(1, pp, 1, 0x2a, d - 16, rest, x); }
         else {
             rr(1, 0x85, x, x);
             let negative = short(8);
-            vrr(1, pp, 1, 0x2a, d - 16, XTMP - 16, x);
+            vrr(1, pp, 1, 0x2a, d - 16, rest, x);
             let end = short(-1);
             land(negative);
             // Half of it, with the lost bit kept for rounding.
@@ -1127,7 +1155,7 @@ fn emit_convert(v: i64, op: i64) {
             alu_ri(0, 4, RCX, 1);
             rr(1, 0xd1, 5, RAX);
             rr(1, 0x0b, RAX, RCX);
-            vrr(1, pp, 1, 0x2a, d - 16, XTMP - 16, RAX);
+            vrr(1, pp, 1, 0x2a, d - 16, rest, RAX);
             vrr(1, pp, 0, 0x58, d - 16, d - 16, d - 16);
             land(end);
         }
@@ -1181,6 +1209,7 @@ fn emit_value(v: i64) {
         let r = reg_of(ins[v].a, RAX);
         if ins[v].b != 0 { rr(1, 0x3b, r, reg_of(ins[v].b, RCX)); } else { at_limit(r); }
         e(0x870f, 2); oob.push(at as! u32); e(0, 4);
+        if r == RAX && where(ins[v].a) >= 32 { fresh_at = at; fresh_loc = where(ins[v].a); fresh_reg = RAX; }
     }
     else if op == CALL || op == CALLI { emit_call(v); }
     else if op == TGET || op == TSET {
@@ -1340,6 +1369,8 @@ fn stays(b: i64, e: i64) -> bool {
     let l: i64 = blocks[b].loop_id; let to: i64 = edges[e].to;
     return to == loops[l].header || to > b && to <= loops[l].last && (goes_back[to] || blocks[to].loop_id != l);
 }
+// Blocks that do nothing are for the rare case more often than not.
+fn short_way(e: i64) -> bool { let b .= blocks[edges[e].to]; return b.first == 0 && b.preds == 1 && b.term == JMP; }
 fn leaves(b: i64, e: i64) -> bool { return blocks[b].loop_id != 0 && !stays(b, e); }
 fn way(b: i64, e: i64, n: i64) {
     let to: i64 = edges[e].to;
@@ -1379,6 +1410,7 @@ fn layout() {
             let t: i64 = b.e0; let e: i64 = b.e1;
             var part = f / 2;
             if leaves(i, t) != leaves(i, e) { part = if leaves(i, t) { f / 8 } else { f - f / 8 }; }
+            else if short_way(t) != short_way(e) { part = if short_way(t) { f * 3 / 8 } else { f - f * 3 / 8 }; }
             if ins[b.cond].op == THREW { part = f >> 6; }
             if blocks[edges[t].to].cold { part = 0; } else if blocks[edges[e].to].cold { part = f; }
             if edges[t].to < edges[e].to { way(i, t, part); way(i, e, f - part); } else { way(i, e, f - part); way(i, t, part); }
@@ -1505,6 +1537,7 @@ fn emit_function() {
         early = bare[b] != 0;
         if early { frame = 0; pushes = 0; } else { frame = (out_words + all_slots()) * 8; pushes = popcount((used_regs & CALLEE_SAVED) as! u64) as i64; }
         block_at[b] = at as! u32; fresh_at = -1; zero_at = -1;
+        if blocks[b].preds != 1 { cmp_at = -1; }
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.
         if reloads.len > 0 { find_reload(block_pos[b]); }
@@ -1565,7 +1598,9 @@ fn find_copy(b: i64) {
 fn compile_function(f: i64) {
     build(f);
     widen_loops();
+    count_along();
     order_sums();
+    join_choices();
     split_branches();
     number();
     lifetimes();

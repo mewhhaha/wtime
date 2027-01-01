@@ -151,6 +151,8 @@ fn use_compare(c: i64) {
     }
     use_here(a); use_here(b);
 }
+// Two bytes that change places.
+fn turns(v: i64, by: i64) -> bool { let x .= ins[v]; return x.op == BSWAP && x.ty == I32 && ins[x.a].bits <= 16 && uses[v] == 1 && x.bb == use_block && is_const(by) && ins[by].imm == 16; }
 fn is_and(op: i64) -> bool { return op == 0x71 || op == 0x83; }
 // The conditions of a branch that takes one jump for each of its two parts.
 fn splits(c: i64) -> bool {
@@ -256,6 +258,12 @@ fn lifetimes() {
                 uses[x.a] -= 1; uses[x.b] -= 1; uses[x.c] -= 1;
                 continue;
             }
+            if is_load(op) {
+                if uses[v] == 0 && x.b == QUIET { x.op = 0x6a; uses[x.a] -= 1; uses[x.c] -= 1; continue; }
+                weight[v] += use_weight;
+                use_here(x.a); use_here(x.c);
+                continue;
+            }
             weight[v] += use_weight;
             if op == CALL || op == CALLI {
                 var s: i64 = 0; var ni: i64 = 0; var nf: i64 = 0;
@@ -275,6 +283,7 @@ fn lifetimes() {
             if op == PARAM { want(v, param_loc[x.imm]); continue; }
             if is_compare(op) { use_compare(v); continue; }
             if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
+            if (op == 0x76 || op == 0x88) && turns(x.a, x.b) { home[x.a] = FOLDED; if hint[v] == NOWHERE { hint[v] = ins[x.a].a as! i32; } use_here(ins[x.a].a); continue; }
             if (op == BSWAP || op == LOW) && hint[v] == NOWHERE { hint[v] = x.a as! i32; }
             if (op == 0xac || (op >= 0xc0 && op <= 0xc4)) && load_signed(v) { continue; }
             if (op == 0x71 || op == 0x83) && drops_bits(x.a, x.b) && uses[x.b] == 1 && ins[x.b].bb == use_block { home[x.b] = FOLDED; use_here(x.a); use_here(ins[x.b].a); continue; }
@@ -285,6 +294,7 @@ fn lifetimes() {
                 if hint[v] == NOWHERE { hint[v] = x.a as! i32; }
                 if k <= 4 && !is_const(x.a) && fold_carry(x.b) { use_here(x.a); continue; }
                 if k == 3 && !is_const(x.b) && fold_carry(x.a) { let t = x.a; x.a = x.b; x.b = t; use_here(x.a); continue; }
+                if k == 3 && wide && fold_sum(v) { continue; }
                 if k == 3 && !is_const(x.b) {
                     // x + y * 2, 4 or 8
                     if fold_scale(x.b, wide) { use_here(x.a); continue; }
@@ -330,6 +340,25 @@ fn fold_update(v: i64) -> bool {
         ins[y].a = l as! u32; ins[y].b = o as! u32;
         home[l] = FOLDED; home[y] = FOLDED;
         use_here(o); use_here(x.a); use_here(x.c);
+        return true;
+    }
+    return false;
+}
+// x + y * 2^k + a constant is one instruction. Then c is where the other sum is, plus 1.
+fn fold_sum(v: i64) -> bool {
+    let x .= ins[v];
+    for i in 2 {
+        let s: i64 = if i == 0 { x.a } else { x.b }; let o: i64 = if i == 0 { x.b } else { x.a };
+        let y .= ins[s];
+        if y.op != 0x7c || uses[s] != 1 || y.bb != use_block || home[s] == FOLDED { continue; }
+        let inner = is_const(y.b); let c: i64 = if inner { y.b } else { o };
+        if !is_const(c) || inner && is_const(o) || !fits32(ins[c].imm) { continue; }
+        home[s] = FOLDED;
+        x.a = s as! u32; x.b = o as! u32; x.c = 1;
+        // The part that can be doubled last.
+        let p: i64 = y.a; let q: i64 = if inner { o } else { y.b };
+        if !fold_scale(q, true) { use_here(q); }
+        use_here(p);
         return true;
     }
     return false;

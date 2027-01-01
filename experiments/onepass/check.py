@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares random programs built by onepass and by wtime-aot.
 
-check.py [--kind module|distant|checked|loops|leaves|calls|straight|updates|throws|vectors|arrays|offsets] [--first SEED] [--count N] [--functions N]
+check.py [--kind module|distant|checked|loops|leaves|calls|straight|updates|throws|vectors|arrays|offsets|pieces] [--first SEED] [--count N] [--functions N]
 Needs wat2wasm (for throws, vectors and arrays wasm-tools) and wtime-aot in PATH, and build/onepass from build.sh.
 The programs come from here and from two of the scripts of wtime. The checked ones trap,
 and run again after each trap from the next function on.
@@ -25,6 +25,7 @@ import throws
 import vectors
 import arrays
 import offsets
+import pieces
 import updates
 import loops
 
@@ -46,7 +47,7 @@ def run(program, skip):
         return "timeout", b""
 
 
-def compare(work, checked, functions):
+def compare(work, checked, functions, marked):
     skip = 0
     while True:
         want, got = run(work + "/wtime", skip), run(work + "/onepass", skip)
@@ -55,6 +56,11 @@ def compare(work, checked, functions):
         if not checked or want[0] == 0:
             return None
         out = want[1].split()
+        if marked:
+            skip = max(int(x) for x in out if x.startswith(b"1000000")) - 1000000000 + 1
+            if skip >= 3 * functions:
+                return None
+            continue
         skip = int(out[-1 if len(out) % 3 == 1 else -3]) + 1
         if skip >= 3 * functions:
             return None
@@ -62,7 +68,7 @@ def compare(work, checked, functions):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops", "leaves", "calls", "straight", "updates", "throws", "vectors", "arrays", "offsets"], default="module")
+    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops", "leaves", "calls", "straight", "updates", "throws", "vectors", "arrays", "offsets", "pieces"], default="module")
     parser.add_argument("--first", type=int, default=0)
     parser.add_argument("--count", type=int, default=50)
     parser.add_argument("--functions", type=int, default=6)
@@ -89,6 +95,8 @@ def main():
                 text = arrays.module(rng, args.functions)
             elif args.kind == "offsets":
                 text = offsets.module(rng, args.functions)
+            elif args.kind == "pieces":
+                text = pieces.module(rng, args.functions)
             elif args.kind == "straight":
                 text = straight.module(rng, args.functions)
             else:
@@ -103,7 +111,7 @@ def main():
             subprocess.run(["wtime-aot", wasm, "--opt-size", "-o", work + "/wtime"], check=True)
             jobs = "1" if seed % 4 else "3"
             built = subprocess.run([HERE + "/build/onepass", wasm, "-o", work + "/onepass", "--jobs", jobs])
-            fault = "does not compile" if built.returncode else compare(work, args.kind == "checked", args.functions)
+            fault = "does not compile" if built.returncode else compare(work, args.kind in ("checked", "pieces"), args.functions, args.kind == "pieces")
             if fault:
                 bad += 1
                 print(f"{args.kind} {seed}: {fault}")
