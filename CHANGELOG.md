@@ -4,6 +4,20 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- With `--block-counts`, x64 code is arranged by exact counts of blocks and of
+  the ways between them. Code that hardly ran goes behind all functions, and a
+  way that decides later branches goes past them. Functions with the same code
+  add up their counts. With the same counts as before, a translated TypeScript
+  compiler takes 6% fewer jumps and about 5% fewer processor cycles.
+- Frames that only some ways through an x64 function need are made where these
+  ways go on, which saves jumps.
+- A program that used `wt_fork` ends without waiting until its memory is freed.
+- `wt_lanes_open` starts a helper that makes huge pages for lanes before they
+  are needed, where the system does not do so by itself. `wt_memory_share` keeps
+  the huge pages of lanes.
+
 ## [0.18.64] - 2027-01-01
 
 ### Changed

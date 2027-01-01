@@ -4147,6 +4147,11 @@ def known_branches_module(seed: int) -> str:
     def leave(depth: int, exits: list[bool]) -> str:
         to = rng.randrange(len(exits))
         given = value(0, exits) if exits[-1 - to] else ""
+        if rng.random() < 0.3:
+            # A table, perhaps with one way only.
+            others = [k for k in range(len(exits)) if exits[-1 - k] == exits[-1 - to]]
+            ways = " ".join(str(rng.choice(others)) for _ in range(rng.choice((0, 1, 2, 3))))
+            return f"(br_table {ways} {to} {given} {value(1, exits)})"
         if rng.random() < 0.4:
             return f"(br {to} {given})" if given else f"(br {to})"
         return f"(drop (br_if {to} {given} {test()}))" if given else f"(br_if {to} {test()})"
@@ -4182,16 +4187,19 @@ def known_branches_module(seed: int) -> str:
     return f"""(module (memory 1) {" ".join(funcs)} (func (export "run") (param i32) (result i32) {total}))"""
 
 
-def check_known_branches(aot: str, conf: str, tmp: Path, seeds: range = range(6)) -> None:
-    # Both generators give the same, also where the optimizing one leads a jump past branches that it knows.
+def check_known_branches(aot: str, conf: str, tmp: Path, seeds=(*range(6), 8, 36)) -> None:
+    # Both generators give the same, also where the optimizing one leads a jump past branches that it knows, and past
+    # those that only the counted code is worth following.
     for seed in seeds:
         wasm = encode(conf, tmp, "known-branches", known_branches_module(seed))
         answers = []
-        for flags in (["--guard-pages"], ["--guard-pages", "--whole-program"], ["--guard-pages", "--baseline"]):
-            so = tmp / f"known-branches-{seed}-{'-'.join(flags)}.so"
-            run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        counts = tmp / "known-branches.counts"
+        for name, flags in (("usual", []), ("whole", ["--whole-program"]), ("baseline", ["--baseline"]),
+                            ("counting", ["--whole-program", "--count-blocks", str(counts)]), ("counted", ["--whole-program", "--block-counts", str(counts)])):
+            so = tmp / f"known-branches-{seed}-{name}.so"
+            run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", *flags, "-o", str(so)])
             answers.append(run_library(so, range(4)))
-        assert answers[0] == answers[1] == answers[2], (seed, answers)
+        assert all(answer == answers[0] for answer in answers), (seed, answers)
 
 
 def check_plain_heights(aot: str, conf: str, tmp: Path) -> None:
@@ -4264,6 +4272,26 @@ def check_value_below_branch(aot: str, conf: str, tmp: Path) -> None:
         so = tmp / f"value-below-{name}.so"
         run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(so)])
         assert run_library(so, (0, 1)) == [200, 200], name
+
+
+def check_index_of_one_way_table(aot: str, conf: str, tmp: Path) -> None:
+    # A table with one target is a jump that leaves its index above the value 42, which the code behind it takes along.
+    # Counted code that knows $known gets a copy of both.
+    wasm = encode(conf, tmp, "one-way-table", """(module (memory 1)
+        (func $f (param $way i32) (result i32) (local $known i32)
+          (block $out (result i32)
+            (block $next (result i32)
+              (if (local.get $way) (then (i32.store (i32.const 8) (i32.const 5)) (local.set $known (i32.const 1)))
+                (else (i32.store (i32.const 16) (i32.const 6))))
+              (br_table $next (i32.const 42) (i32.add (local.get $way) (i32.load (i32.const 8)))))
+            (br_if $out (local.get $known))
+            (i32.add (i32.const 100))))
+        (func (export "run") (param i32) (result i32) (call $f (local.get 0))))""")
+    counts = tmp / "one-way-table.counts"
+    for flags in (["--count-blocks", str(counts)], ["--block-counts", str(counts)]):
+        so = tmp / f"one-way-table{flags[0]}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", *flags, "-o", str(so)])
+        assert run_library(so, (0, 1, 2)) == [142, 42, 42], flags
 
 
 def check_kept_float(aot: str, conf: str, tmp: Path) -> None:
@@ -5487,6 +5515,7 @@ def main() -> int:
         check_known_branches(aot, conf, tmp)
         check_plain_heights(aot, conf, tmp)
         check_value_below_branch(aot, conf, tmp)
+        check_index_of_one_way_table(aot, conf, tmp)
         check_kept_float(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)

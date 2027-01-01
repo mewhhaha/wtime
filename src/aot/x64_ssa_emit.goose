@@ -9,6 +9,7 @@ import aot.x64_asm;
 import aot.x64_ssa;
 import aot.x64_ssa_sink;
 import aot.x64_ssa_views;
+import aot.x64_ssa_turns;
 import aot.x64_ssa_alloc;
 import aot.x64_library;
 import aot.x64_tables;
@@ -1672,36 +1673,49 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             }
         }
     }
-    ssa_chain(s, layout);
+    let usual = ssa_chain(s, layout);
+    s.split = -1;
     for b in layout {
-        if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); }
-        if s.blocks[b].bare_ret >= 0 { s.blocks[b].bare_ret = x64_new_label(a); }
+        if b >= 2 * s.blocks.len { s.blocks[b - 2 * s.blocks.len].bare_ret = x64_new_label(a); }
+        else if b >= s.blocks.len { s.blocks[b - s.blocks.len].entry = x64_new_label(a); }
     }
     if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
     s.bare = false;
-    var apart: i64[>..] = []; // blocks whose entry does not stand before them
-    var bare_apart: i64[>..] = []; // clean SO_RET blocks whose bare_ret does not stand before them
     var tbl_lbls: i64[>..] = [];
     var tbl_starts: i64[>..] = [];
     var tbl_lens: i64[>..] = [];
     var tbl_targets: i64[>..] = [];
     var moved: i64 = 0;        // in all of them
     var fwd = SsaFwd {};
-    for b, bi in layout {
+    for at, bi in layout {
+        let b = at % s.blocks.len;
         let here = s.blocks[b];
-        let follow = if bi + 1 < layout.len { layout[bi + 1] } else { -1 };
-        if s.bare && here.entry >= 0 { x64_bind(a, here.entry); ssa_enter(s, a); }
-        else if here.entry >= 0 { apart.push(b); }
-        if s.bare && here.bare_ret >= 0 {
+        if bi == usual {
+            s.split = x64_new_label(a);
+            x64_bind(a, s.split);
+            a.zero_end = -1;
+            a.cmp_end = -1;
+        }
+        let beside = if bi + 1 < layout.len && bi + 1 != usual { layout[bi + 1] } else { -1 };
+        if at >= 2 * s.blocks.len {
+            s.bare = true;
             x64_bind(a, here.bare_ret);
             ssa_fwd_clear(fwd);
             a.last_push_end = -1;
             if x64_count_path.len > 0 && here.first >= 0 { x64_count_block(a, s.ranges[here.first].from); }
             let _ = ssa_emit_ops(s, a, m, b, -1, edges, inner, traps, func_lbls, stubs, tbl_lbls, tbl_starts, tbl_lens, tbl_targets, fwd);
-        } else if here.bare_ret >= 0 { bare_apart.push(b); }
+            continue;
+        }
+        if at >= s.blocks.len {
+            x64_bind(a, here.entry);
+            ssa_enter(s, a);
+            if beside != b { x64_jmp(a, here.label); }
+            continue;
+        }
+        let follow = ssa_beside(s, here, beside);
         var only = if bi > 0 { here.only } else { -1 };
         while only >= 0 && only != layout[bi - 1] && ssa_target(s, only) == b { only = s.blocks[only].only; }
-        let fwd_fall = bi > 0 && only == layout[bi - 1] && here.entry < 0 && here.bare_ret < 0
+        let fwd_fall = bi > 0 && bi != usual && only == layout[bi - 1] && here.entry < 0 && here.bare_ret < 0
             && here.bare == s.blocks[only].bare && (s.blocks[only].term == SO_BRANCH || s.blocks[only].term == SO_JUMP)
             && x64_count_path.len == 0;
         let fall = fwd_fall && (a.zero_end == a.code.len || a.cmp_end == a.code.len);
@@ -1724,19 +1738,6 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         moved += ssa_emit_ops(s, a, m, b, follow, edges, inner, traps, func_lbls, stubs, tbl_lbls, tbl_starts, tbl_lens, tbl_targets, fwd);
     }
     if moved < inner.len { s.failed = true; }
-    for b in apart {
-        x64_bind(a, s.blocks[b].entry);
-        ssa_enter(s, a);
-        x64_jmp(a, s.blocks[b].label);
-    }
-    for b in bare_apart {
-        s.bare = true;
-        x64_bind(a, s.blocks[b].bare_ret);
-        ssa_fwd_clear(fwd);
-        a.last_push_end = -1;
-        if x64_count_path.len > 0 && s.blocks[b].first >= 0 { x64_count_block(a, s.ranges[s.blocks[b].first].from); }
-        let _ = ssa_emit_ops(s, a, m, b, -1, edges, inner, traps, func_lbls, stubs, tbl_lbls, tbl_starts, tbl_lens, tbl_targets, fwd);
-    }
     for ti in 0..tbl_lbls.len {
         x64_bind(a, tbl_lbls[ti]);
         let st = tbl_starts[ti];
@@ -1749,6 +1750,18 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
     s.bare = false;
 }
 
+// The block that code falls into: the next one in the layout unless it stands there in another form.
+fn ssa_beside(s: const Ssa&, here: SsaBlock, next: i64) -> i64 {
+    if next < 0 { return -1; }
+    let form = next / s.blocks.len;
+    let b = next % s.blocks.len;
+    if !here.bare { return if form == 0 { b } else { -1 }; }
+    if s.blocks[b].bare_ret >= 0 { return if form == 2 { b } else { -1 }; }
+    // A plain jump makes the frame before it.
+    if s.blocks[b].entry >= 0 { return if (form == 1) == (here.term != SO_JUMP) { b } else { -1 }; }
+    return b;
+}
+
 fn ssa_follow(s: const Ssa&, b: i64, trap: i64) -> i64 { return if b >= 0 { ssa_label(s, b, trap) } else { -1 }; }
 
 // Compiles one function to its register entry. False if it is left to the other generator.
@@ -1757,7 +1770,6 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     let ty = m.subtypes[m.functions[body]];
     let b = m.bodies[body];
     if s.labels[f] < 0 || b.insns_len > SSA_MAX_INSNS { return false; }
-    s.values.clear(); s.wides.clear(); s.wides.push(0); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
     s.kinds.clear();
     s.failed = false;
     s.state = 0;
@@ -1774,6 +1786,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     while true {
         s.blocks.clear(); s.ranges.clear(); s.frames.clear(); s.table_pool.clear();
         if !ssa_graph(s, m) { return false; }
+        ssa_weigh(s, m);
         if x64_count_path.len == 0 { ssa_thread(s, m); }
         if ssa_analyze(s) { ssa_counted(s, m); break; }
         // Copies can leave a loop with two ways in.
@@ -1782,10 +1795,31 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     }
     var size: i64 = 256;
     while size < b.insns_len { size *= 2; }
-    s.heads.clear();
-    s.heads.resize(size, -1);
-    ssa_clear_definitions(s, size * 2);
-    ssa_fill(s, m, ty.len1);
+    var turns: i64 = if x64_entry_count > 0.0 { TURN_ROUNDS } else { 0 };
+    var graph: SsaBlock[>..] = [];
+    while true {
+        graph.clear();
+        if turns > 0 { graph.append(s.blocks); }
+        s.values.clear(); s.wides.clear(); s.wides.push(0); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
+        s.state = 0;
+        s.heads.clear();
+        s.heads.resize(size, -1);
+        ssa_clear_definitions(s, size * 2);
+        ssa_fill(s, m, ty.len1);
+        if s.failed { return false; }
+        if turns == 0 { break; }
+        turns -= 1;
+        let made = s.values.len;
+        if ssa_turn(s, m, graph) {
+            if ssa_analyze(s) { ssa_counted(s, m); continue; }
+            return false;
+        }
+        if s.values.len == made { break; }
+        // The search made values that belong nowhere.
+        s.blocks.clear();
+        s.blocks.append(graph);
+        turns = 0;
+    }
     if s.failed { return false; }
     ssa_mark(s);
     ssa_views(s);
@@ -1883,7 +1917,9 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
         s.call_clobbers[f] = clob & s.vol;
         s.call_xmm[f] = xm & SSA_XMM_ALL;
     }
+    a.rx_split = if s.split >= 0 { a.labels[s.split] } else { -1 };
     x64_relax_branches(a, code_start, fixup_start, label_start);
+    a.rx_split = -1;
     return true;
 }
 
@@ -2112,6 +2148,7 @@ fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: co
         var f_fe: i64[>..] = []; f_fe.resize(m.bodies.len, -1);
         var f_ls: i64[>..] = []; f_ls.resize(m.bodies.len, -1);
         var f_le: i64[>..] = []; f_le.resize(m.bodies.len, -1);
+        var f_sp: i64[>..] = []; f_sp.resize(m.bodies.len, -1);   // where the rare part starts
         for bi in post {
             let fs = a.fixups.len;
             let ls = a.labels.len;
@@ -2124,6 +2161,7 @@ fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: co
                 f_fe[bi] = a.fixups.len;
                 f_ls[bi] = ls;
                 f_le[bi] = a.labels.len;
+                f_sp[bi] = if s.split >= 0 { a.labels[s.split] } else { a.code.len };
                 if alias_head.len > 0 {
                     for k in alias_head[bi]..alias_head[bi + 1] {
                         let af = imp + alias_list[k];
@@ -2143,10 +2181,24 @@ fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: co
             order.push(((255 - lv) << 40) | (rank[bi] << 20) | bi);
         }
         sort(order[..]);
+        var ran: f64[>..] = [];
+        var rest = 0.0;
+        for entry in order {
+            let b = m.bodies[entry & 0xFFFFF];
+            let x = count_ran(m, b.insns_start, b.insns_start + b.insns_len);
+            ran.push(x);
+            rest = rest + x;
+        }
+        // Moving a page of code costs every start half a millisecond, which a few percent of the time do not pay for.
+        let rare = rest / 32.0;
+        x64_hot_code = 0;
+        var f_to: i64[>..] = []; f_to.resize(m.bodies.len, 0);      // how far the two parts move
+        var f_rare: i64[>..] = []; f_rare.resize(m.bodies.len, 0);
         var new_code: u8[>..] = [];
         var new_fixups: X64Fixup[>..] = [];
-        for entry in order {
+        for entry, at in order {
             let bi = entry & 0xFFFFF;
+            rest = rest - ran[at];
             if !done[bi] { continue; }
             if !a.baseline && !a.small {
                 let rem = -(base_code + new_code.len) & 31;
@@ -2154,20 +2206,31 @@ fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: co
                 while left >= 8 { new_code.append("\x0f\x1f\x84\x00\x00\x00\x00\x00"); left -= 8; }
                 while left > 0 { new_code.push(0x90); left -= 1; }
             }
-            let new_pos = base_code + new_code.len;
+            f_to[bi] = base_code + new_code.len - f_cs[bi];
+            new_code.append(a.code[f_cs[bi]..f_sp[bi]]);
+            if x64_hot_code == 0 && rest < rare { x64_hot_code = base_code + new_code.len; }
+        }
+        for entry in order {
+            let bi = entry & 0xFFFFF;
+            if !done[bi] { continue; }
+            f_rare[bi] = base_code + new_code.len - f_sp[bi];
+            new_code.append(a.code[f_sp[bi]..f_ce[bi]]);
+        }
+        for entry in order {
+            let bi = entry & 0xFFFFF;
+            if !done[bi] { continue; }
             let cs = f_cs[bi];
             let ce = f_ce[bi];
-            let delta = new_pos - cs;
-            new_code.append(a.code[cs..ce]);
+            let sp = f_sp[bi];
             for fi in f_fs[bi]..f_fe[bi] {
                 var fx = a.fixups[fi];
-                if fx.kind != 5 { fx.pos += delta; }
+                if fx.kind != 5 { fx.pos += if fx.pos < sp { f_to[bi] } else { f_rare[bi] }; }
                 new_fixups.push(fx);
             }
-            a.labels[s.labels[imp + bi]] += delta;
+            a.labels[s.labels[imp + bi]] += f_to[bi];
             for l in f_ls[bi]..f_le[bi] {
                 let lp = a.labels[l];
-                if lp >= cs && lp <= ce { a.labels[l] = lp + delta; }
+                if lp >= cs && lp <= ce { a.labels[l] = lp + (if lp < sp || sp == ce { f_to[bi] } else { f_rare[bi] }); }
             }
         }
         a.code.resize(base_code, 0);
