@@ -10,6 +10,13 @@ All notable changes to `wtime` are documented in this file.
   the stack pointer at every block after a smaller function was inlined into
   them, unless a branch leaves values behind. Scriptw programs with generators,
   async functions or linked objects run 7 to 9% fewer instructions.
+- Calls into x64 and C libraries that use floats no longer clear the exception flags
+  of a host that is otherwise in the guest's floating-point mode. That stalled the
+  processor, and Wasm can't observe the flags. x64 libraries also compare names of
+  exports up to 24 bytes four at a time. From a host with a flag set, as after most
+  float operations, a call to a small function takes 8 to 11 ns through x64, where it
+  took 27 to 56 ns. Where no flag is set and the function raises one, it takes up to
+  17 ns longer than before.
 
 ## [0.18.63] - 2027-01-01
 

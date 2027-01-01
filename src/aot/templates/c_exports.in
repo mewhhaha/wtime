@@ -126,7 +126,7 @@ static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
     uint64_t prev = ctx->host_fp;
     ctx->host_fp = fp_get();
     ++ctx->depth;
-    fp_set(GUEST_MODE);
+    if (!fp_fits(ctx->host_fp)) fp_set(GUEST_MODE);
     Fn volatile callee = run;
 #ifdef WT_GUARD_ACTIVE
     WtGuardFrame prev_g = wt_guard_tls;

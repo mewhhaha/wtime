@@ -171,7 +171,7 @@ def check_parallel(args, root, driver):
 
 def check_export_calls(args, root, driver):
     # A mismatch at either end of a short name must leave arguments intact.
-    names = ["a" * n for n in range(1, 10)] + ["aaaaaaab", "baaaaaaa"]
+    names = ["a" * n for n in range(1, 28)] + ["aaaaaaab", "baaaaaaa", "a" * 21 + "ba", "b" + "a" * 23, "a" * 24 + "b"]
     exports = "".join(f'(func (export "{name}") (param i32) (result i32) '
                       f'(i32.add (local.get 0) (i32.const {i})))' for i, name in enumerate(names))
     wat, wasm, lib = root / "entry.wat", root / "entry.wasm", root / "entry.so"
@@ -200,6 +200,92 @@ def check_export_calls(args, root, driver):
         for row in (rows[-3], rows[-1]):
             assert f"rc=0 tr=0 res={expected:08x}" in row, row
     print("Short export names, integer and floating-point entry paths and trap recovery matched")
+
+
+FLOAT_MODE_C = r"""
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <xmmintrin.h>
+
+static unsigned host;
+
+static int32_t callback(void *user, void *active, uint32_t index, uint64_t token, uint64_t arg, uint64_t *out) {
+    // Flags the guest raised before the call don't show, and a mode that the
+    // callback leaves behind doesn't reach the guest.
+    *out = _mm_getcsr() == host;
+    _mm_setcsr(0x5fff);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    void *so = dlopen(argv[1], RTLD_NOW);
+    if (!so) { fprintf(stderr, "%s\n", dlerror()); return 2; }
+    void *(*create)(void *, int32_t (*)(void *, void *, uint32_t, uint64_t, uint64_t, uint64_t *), uint64_t, uint8_t *) =
+        dlsym(so, "wtime_aot_new");
+    int32_t (*call)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *) = dlsym(so, "wtime_aot_call_export");
+    // Clear flags, one of them, all, other rounding, subnormals off in either or both ways, and unmasked.
+    const unsigned modes[] = {0x1f80, 0x1fa0, 0x1fbf, 0x5f80, 0x7fbf, 0x1fc0, 0x9fa0, 0x9fc0, 0x9fe0, 0x0000, 0x003f};
+    const struct { const char *name; uint32_t want; int trap; } cases[] = {
+        {"round", 0x3f800000, 0}, {"small", 0x00400000, 0}, {"tiny", 0x00c00000, 0}, {"zero", 0x7f800000, 0}, {"calm", 7, 0},
+        {"bad", 0, 1}, {"round", 0x3f800000, 0}, {"back", 0x3f800001, 0}, {"round", 0x3f800000, 0},
+    };
+    for (size_t m = 0; m < sizeof modes / sizeof *modes; m++) {
+        uint8_t trap = 0;
+        host = modes[m];
+        _mm_setcsr(host);
+        void *guest = create(NULL, callback, 0, &trap);
+        if (!guest || _mm_getcsr() != host) { fprintf(stderr, "opening changed %x\n", host); return 3; }
+        for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+            uint64_t out = 0;
+            int rc = call(guest, (const uint8_t *)cases[i].name, strlen(cases[i].name), 0, &out, &trap);
+            unsigned after = _mm_getcsr();
+            _mm_setcsr(0x1f80);
+            if (after != host || !rc != !cases[i].trap || (!rc && (uint32_t)out != cases[i].want)) {
+                fprintf(stderr, "%s under %x: %x after, rc %d, %llx\n", cases[i].name, host, after, rc, (unsigned long long)out);
+                return 4;
+            }
+            _mm_setcsr(host);
+        }
+    }
+    return 0;
+}
+"""
+
+
+def check_float_mode(args, root):
+    # Whatever mode and flags the host has, the guest rounds to nearest and
+    # keeps subnormals, and the host finds its own again.
+    source, driver = root / "mode.c", root / "mode"
+    source.write_text(FLOAT_MODE_C)
+    subprocess.run(["cc", "-O1", source, "-o", driver, "-ldl"], check=True)
+    add = "(i32.reinterpret_f32 (f32.add (f32.const 1) (local.get $x)))"
+    wat, wasm = root / "mode.wat", root / "mode.wasm"
+    wat.write_text(f"""(module (import "env" "host" (func $host (param i32) (result i32)))
+      (memory (export "memory") 1) (data (i32.const 0) "\\00\\00\\80\\33\\00\\00\\80\\00\\00\\00\\00\\00\\00\\00\\40\\00")
+      (func (export "round") (result i32) (local $x f32)
+        (local.set $x (f32.load (i32.const 0))) {add})
+      (func (export "small") (result i32)
+        (i32.reinterpret_f32 (f32.mul (f32.load (i32.const 4)) (f32.const 0.5))))
+      (func (export "tiny") (result i32)
+        (i32.reinterpret_f32 (f32.mul (f32.load (i32.const 12)) (f32.const 3))))
+      (func (export "zero") (result i32)
+        (i32.reinterpret_f32 (f32.div (f32.const 1) (f32.load (i32.const 8)))))
+      (func (export "calm") (result i32) (i32.const 7))
+      (func (export "bad") (result i32) (local $x f32)
+        (local.set $x (f32.load (i32.const 0))) (drop {add}) unreachable)
+      (func (export "back") (result i32) (local $x f32) (local $sum i32)
+        (local.set $x (f32.load (i32.const 0)))
+        (local.set $sum {add})
+        (local.set $sum (i32.add (local.get $sum) (call $host (i32.const 0))))
+        (i32.add (local.get $sum) (i32.sub {add} (i32.const 0x3f800000)))))""")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    for flags in (["--backend", "x64"], ["--backend", "x64", "--guard-pages"], ["--backend", "c"]):
+        built = subprocess.check_output([args.compiler, "build", wasm, "--cdylib", "--cache", root / "mode-cache", *flags],
+                                        text=True).strip()
+        subprocess.run([driver, built], check=True)
+    print("Host floating-point modes and flags survive calls, traps and callbacks")
 
 
 def check_packed_loop(args, root, driver):
@@ -1258,6 +1344,7 @@ def check(args, root):
     check_escape(args, root, driver)
     check_parallel(args, root, driver)
     check_export_calls(args, root, driver)
+    check_float_mode(args, root)
     check_packed_loop(args, root, driver)
     check_scalar_calls(args, root, driver)
     check_constant_division(args, root, driver)

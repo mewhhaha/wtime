@@ -123,7 +123,7 @@ fn xl_metadata(a: X64Asm&, m: const wdec::Module&, names: u8[>..]&, syms: ElfSym
 }
 
 // Compare RSI[0..RDX], restoring every argument before the next candidate.
-fn xl_match(a: X64Asm&, name: const u8[:], miss: i64, checked: bool = false, inline_words: bool = false) {
+fn xl_match(a: X64Asm&, name: const u8[:], miss: i64, checked: bool = false) {
     if !checked {
         x64_cmp_ri(a,true,RDX,name.len as i32);
         x64_jcc(a,CC_NE,miss);
@@ -132,7 +132,7 @@ fn xl_match(a: X64Asm&, name: const u8[:], miss: i64, checked: bool = false, inl
     }
     // Compare short names in place, keeping all argument registers live.
     // The first and last loads can overlap but never cross the name.
-    if name.len <= 8 || (inline_words && name.len <= 24) {
+    if name.len <= 24 {
         if name.len >= 4 {
             var pos: i64 = 0;
             while pos < name.len {
@@ -209,7 +209,7 @@ fn xl_global(a: X64Asm&, m: const wdec::Module&, active: bool, set: bool,
         let ty = m.globals[ex.index].ty;
         if !set || ty.mutable {
             let miss = x64_new_label(a);
-            xl_match(a,wdec::mod_slice(m,ex.name),miss,false,shared >= 0);
+            xl_match(a,wdec::mod_slice(m,ex.name),miss);
             xl_global_value(a,xl_global_tag(ty.value.kind),128+8*(ex.index as i32),set);
             x64_bind(a,miss);
         }
@@ -336,7 +336,15 @@ fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
         a.code.append([0x0f,0xae,0x1c,0x24]); // stmxcsr [rsp]
         x64_mov_ri32(a,RAX,0x1f80);
         x64_mov_mr(a,false,RSP,4,RAX);
+        // Clearing exception flags stalls the processor. Wasm can't observe
+        // them, so stay in the host's mode if it only differs in those.
+        let same = x64_new_label(a);
+        x64_mov_rm(a,false,RAX,RSP,0);
+        x64_sub_ri(a,false,RAX,0x1f81);
+        x64_cmp_ri(a,false,RAX,0x3f);
+        x64_jcc(a,CC_B,same);
         a.code.append([0x0f,0xae,0x54,0x24,4]); // ldmxcsr [rsp+4]
+        x64_bind(a,same);
     }
     x64_mov_mr(a,true,RSP,8,result);
     x64_mov_mr(a,true,RSP,16,trap);
@@ -834,7 +842,7 @@ recursive fn xl_named_exports(a: X64Asm&, m: const wdec::Module&, targets: const
         let ex = m.exports[i];
         let miss = x64_new_label(a);
         let global = ex.kind == wtype::ExternalKind.Global;
-        xl_match(a,wdec::mod_slice(m,ex.name),miss,checked,global);
+        xl_match(a,wdec::mod_slice(m,ex.name),miss,checked);
         if global {
             let ty = m.globals[ex.index].ty;
             var slot = xl_global_tag(ty.value.kind);
