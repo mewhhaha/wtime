@@ -69,7 +69,7 @@ const ST_V128: u8 = 3;
 
 const SSA_MAX_INSNS: i64 = 60000;
 const SSA_INLINE: u64 = 128; // the most bytes that are copied or cleared without a call
-const SSA_LOADS: i64 = 40; // known memory words at one point
+const SSA_LOADS: i64 = 64; // known memory words at one point
 const SSA_NONE: i64 = -1;
 
 struct SsaValue {
@@ -205,6 +205,9 @@ root struct Ssa {
     wide_args: bool[>..] = [], // functions that pass up to 7 scalar params in registers
     dispatch: i64[>..] = [],   // for each type, where calls through a table go, or -1
     writes: bool[>..] = [],    // functions that may change memory or globals
+    writes_mem: bool[>..] = [], // functions that may change linear memory or memory.size
+    writes_gmask: u64[>..] = [], // globals 0..63 that each function may change
+    writes_ghi: bool[>..] = [], // whether each function may change a global >= 64
     call_clobbers: u32[>..] = [], // volatile GPRs written by each compiled function's fast entry
     call_xmm: u16[>..] = [],      // XMM0..XMM10 written by each compiled function's fast entry
     // For the function.
@@ -222,7 +225,10 @@ root struct Ssa {
     var_odd: u64[>..] = [],    // the locals that each block sets to anything but themselves plus a small number
     bounds: SsaBounds[>..] = [], // of the phis of counters
     var_live: u64[>..] = [],   // the locals whose value at the start of each block matters
-    var_writes: bool[>..] = [], // whether a block writes memory or globals
+    var_writes_mem: bool[>..] = [], // whether a block writes linear memory or memory.size
+    var_writes_gmask: u64[>..] = [], // globals 0..63 that a block may write
+    var_writes_ghi: bool[>..] = [], // whether a block may write a global >= 64
+    var_calls: bool[>..] = [], // whether a block contains a call
     var_lowest: i64[>..] = [], // the lowest height of the operand stack in each block
     pred_live: bool[>..] = [], // whether that predecessor still leads there, known when the block starts
     body_pool: i64[>..] = [],
@@ -1053,10 +1059,13 @@ fn ssa_ret_size(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64) -> i6
     return n;
 }
 
-// Splits small SO_RET blocks reached by both call-free and post-call paths so bare fast paths can return without building a frame.
+// Splits small call-free return epilogues (up to 3 acyclic blocks ending in SO_RET) reached by both
+// call-free and post-call paths so bare fast paths can return without building a frame.
 fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
     ssa_order(s, false);
     let nb = s.blocks.len;
+    var own_call: bool[>..] = [];
+    own_call.resize(nb, false);
     var framed: bool[>..] = [];
     framed.resize(nb, false);
     s.work.clear();
@@ -1072,7 +1081,7 @@ fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
             }
             r = s.ranges[r].next;
         }
-        if has { framed[b] = true; s.work.push(b); }
+        if has { own_call[b] = true; framed[b] = true; s.work.push(b); }
     }
     if s.work.len == 0 || framed[0] { return; }
     while s.work.len > 0 {
@@ -1083,26 +1092,87 @@ fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
             if t >= 0 && !framed[t] { framed[t] = true; s.work.push(t); }
         }
     }
+    // Depth of acyclic call-free return epilogue starting at each framed block (1 = SO_RET, 2..3 = JUMP/BRANCH -> epilogue).
+    var depth: i32[>..] = [];
+    depth.resize(nb, 0);
+    var i = s.order.len;
+    while i > 0 {
+        i -= 1;
+        let b = s.order[i];
+        if !framed[b] || own_call[b] || s.blocks[b].loop_start { continue; }
+        let term = s.blocks[b].term;
+        if term != SO_RET && term != SO_JUMP && term != SO_BRANCH { continue; }
+        if ssa_ret_size(s, m, b, 32) > 32 { continue; }
+        if term == SO_RET { depth[b] = 1; continue; }
+        var best: i32 = 0;
+        let n = ssa_succ_count(s, b);
+        for k in 0..n {
+            let t = ssa_succ(s, b, k);
+            if t >= 0 && t < nb && depth[t] > 0 && depth[t] < 5 && s.blocks[t].rpo > s.blocks[b].rpo {
+                let d = depth[t] + 1;
+                if best == 0 || d < best { best = d; }
+            }
+        }
+        depth[b] = best;
+    }
     var bare_copy: i64[>..] = [];
     bare_copy.resize(nb, -1);
+    var added: f64[>..] = [];
+    added.resize(nb, 0.0);
+    let min_multi = if s.blocks[0].count > 0.0 { s.blocks[0].count * 0.05 } else { 0.0 };
     for b in s.order {
         if framed[b] { continue; }
         let n = ssa_succ_count(s, b);
         for k in 0..n {
             let t = ssa_succ(s, b, k);
-            if t < 0 || !framed[t] || s.blocks[t].term != SO_RET { continue; }
-            if ssa_ret_size(s, m, t, 32) > 32 { continue; }
+            if t < 0 || t >= nb || !framed[t] || depth[t] == 0 { continue; }
+            let flow = max(ssa_flow(s, b, k), 0.0);
+            if depth[t] > 1 && s.blocks[0].count > 0.0 && flow < min_multi { continue; }
             if bare_copy[t] < 0 {
                 let c = ssa_new_block(s, s.blocks[t].h, s.blocks[t].moved);
-                s.blocks[c].count = 0.0;
+                s.blocks[c].count = if s.blocks[t].count >= 0.0 { 0.0 } else { -1.0 };
                 if s.blocks[t].first >= 0 { ssa_append(s, c, t); }
-                else { s.blocks[c].term = SO_RET; s.blocks[c].out = s.blocks[t].out; }
+                else {
+                    s.blocks[c].term = s.blocks[t].term;
+                    s.blocks[c].s0 = s.blocks[t].s0;
+                    s.blocks[c].s1 = s.blocks[t].s1;
+                    s.blocks[c].share = s.blocks[t].share;
+                    s.blocks[c].out = s.blocks[t].out;
+                }
                 bare_copy[t] = c;
             }
-            let n = max(ssa_flow(s, b, k), 0.0);
-            s.blocks[bare_copy[t]].count += n;
-            s.blocks[t].count = max(s.blocks[t].count - n, 0.0);
+            added[t] += flow;
             ssa_set_succ(s, b, k, bare_copy[t]);
+        }
+    }
+    for t in s.order {
+        let c = bare_copy[t];
+        if c < 0 { continue; }
+        let f = added[t];
+        if s.blocks[t].count >= 0.0 {
+            s.blocks[c].count = f;
+            s.blocks[t].count = max(s.blocks[t].count - f, 0.0);
+        }
+        let n = ssa_succ_count(s, c);
+        for k in 0..n {
+            let u = ssa_succ(s, c, k);
+            if u < 0 || u >= nb || !framed[u] || depth[u] == 0 || s.blocks[u].rpo <= s.blocks[t].rpo { continue; }
+            if bare_copy[u] < 0 {
+                let cu = ssa_new_block(s, s.blocks[u].h, s.blocks[u].moved);
+                s.blocks[cu].count = if s.blocks[u].count >= 0.0 { 0.0 } else { -1.0 };
+                if s.blocks[u].first >= 0 { ssa_append(s, cu, u); }
+                else {
+                    s.blocks[cu].term = s.blocks[u].term;
+                    s.blocks[cu].s0 = s.blocks[u].s0;
+                    s.blocks[cu].s1 = s.blocks[u].s1;
+                    s.blocks[cu].share = s.blocks[u].share;
+                    s.blocks[cu].out = s.blocks[u].out;
+                }
+                bare_copy[u] = cu;
+            }
+            let uf = if s.blocks[c].term == SO_BRANCH { f * (if k == 0 { s.blocks[c].share } else { 1.0 - s.blocks[c].share }) } else { f };
+            added[u] += uf;
+            ssa_set_succ(s, c, k, bare_copy[u]);
         }
     }
 }
@@ -1890,6 +1960,10 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         let ok, r = ssa_fold(op, s.values[a].imm, s.values[b].imm);
         if ok { return ssa_const(s, r); }
     }
+    if a == b {
+        if k == 1 || k == 9 { return ssa_const(s, 0); }
+        if k == 7 || k == 8 { return ssa_same_width(s, a, w32); }
+    }
     if ssa_is_const(s, a) && (k == 0 || k == 2 || k == 7 || k == 8 || k == 9) { let t = a; a = b; b = t; }
     if ssa_is_const(s, b) {
         var c = s.values[b].imm;
@@ -2073,6 +2147,27 @@ fn ssa_address(s: Ssa&, address: i64, offset: u64) -> SsaAddress {
             if near { fits = true; disp = all; v = s.values[v].a; }
         }
     }
+    if !s.memory64 && fits && s.values[v].op == 0x6A && ssa_is_const(s, s.values[v].b) {
+        let c = (s.values[s.values[v].b].imm & 0xFFFFFFFF) as! i64;
+        let base_a = s.values[v].a as i64;
+        if c > 0 && c < 0x7FFF0000 && more >= 0 && more < SSA_FAR_LIMIT && s.values[base_a].zero {
+            let near, all = ssa_place(s, c + more);
+            if near {
+                var no_wrap = !s.exact && !s.checks && (s.values[base_a].checked as i64) >= c;
+                if !no_wrap {
+                    for l in s.loads {
+                        if l.op != 0x23 && l.op != 0x3F && l.scale == 0 && l.index == base_a && l.disp >= c { no_wrap = true; break; }
+                    }
+                }
+                if !no_wrap {
+                    s.tries = 16;
+                    let kb = ssa_known(s, s.current, base_a, 2);
+                    if kb.lo >= 0 && kb.hi + c <= 0xFFFFFFFF { no_wrap = true; }
+                }
+                if no_wrap { fits = true; disp = all; v = base_a; }
+            }
+        }
+    }
     if !fits && s.far != 0 {
         v = ssa_binary(s, 0x7C, v, ssa_const(s, offset));
         more = 0;
@@ -2236,6 +2331,10 @@ fn ssa_forget(s: Ssa&, at: SsaAddress, size: i64) {
 }
 
 fn ssa_load(s: Ssa&, op: u16, at: SsaAddress) -> i64 {
+    if !s.memory64 && !s.exact && !s.checks && at.scale == 0 && at.index >= 0 && at.disp > 0 && at.disp < 0x7FFF0000
+        && (s.current == 0 || s.current == (s.values[at.index].bb as i64)) && at.disp > (s.values[at.index].checked as i64) {
+        s.values[at.index].checked = at.disp as! i32;
+    }
     for l in s.loads { if l.op == op && l.index == at.index && l.scale == at.scale && l.disp == at.disp { return l.value; } }
     let ty = if op == 0x2A { ST_F32 } else if op == 0x2B { ST_F64 } else if op >= 0xFD00 { ST_V128 } else { ST_INT };
     let zero = ty == ST_INT && op != 0x29 && op != 0x30 && op != 0x32 && op != 0x34;
@@ -2245,6 +2344,10 @@ fn ssa_load(s: Ssa&, op: u16, at: SsaAddress) -> i64 {
 }
 
 fn ssa_store(s: Ssa&, op: u16, at: SsaAddress, x: i64) {
+    if !s.memory64 && !s.exact && !s.checks && at.scale == 0 && at.index >= 0 && at.disp > 0 && at.disp < 0x7FFF0000
+        && (s.current == 0 || s.current == (s.values[at.index].bb as i64)) && at.disp > (s.values[at.index].checked as i64) {
+        s.values[at.index].checked = at.disp as! i32;
+    }
     var value = x;
     let size = ssa_store_size(op);
     if s.values[value].ty == ST_INT && size < 8 { value = ssa_low(s, value); }
@@ -2298,7 +2401,19 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
         while i > 0 { i -= 1; let v = ssa_pop(s); s.args[first + i] = v; }
         let call = ssa_add_value(s, SsaValue { op: SO_CALL, scale: if table { 1 } else { 0 }, a: first as! i32, b: count as! i32,
             c: if table { ins.b as! i32 } else { -1 }, imm: ins.a as u64, .. });
-        if table || s.writes[ins.a] { s.loads.clear(); s.state += 1; }
+        if table { s.loads.clear(); s.state += 1; }
+        else if s.writes[ins.a] {
+            if s.writes_mem[ins.a] { s.loads.clear(); }
+            else {
+                // Evict globals across calls so cheap 1-insn VMContext reloads do not spill across calls.
+                var n: i64 = 0;
+                for i in 0..s.loads.len {
+                    if s.loads[i].op != 0x23 { s.loads[n] = s.loads[i]; n += 1; }
+                }
+                s.loads.resize(n, SsaLoad {});
+            }
+            s.state += 1;
+        }
         for r in 0..ty.len2 {
             let k = ssa_kind(m.val_types[ty.start2 + r]);
             s.stack.push(ssa_add_value(s, SsaValue { op: SO_RESULT, ty: if k == 4 { ST_INT } else { k }, zero: k == 4, a: call as! i32, b: r as! i32, .. }));
@@ -2348,12 +2463,17 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
         let v = ssa_pop(s);
         let k = ssa_kind(m.globals[ins.a].ty.value);
         if k == 9 || k == ST_V128 { s.failed = true; }
+        let g = ins.a as i64;
+        let check_v = if k == 4 { ssa_low(s, v) } else { v };
+        for l in s.loads {
+            if l.op == 0x23 && l.disp == g && ssa_same_val(s, if k == 4 { ssa_low(s, l.value) } else { l.value }, check_v, k == 4) { return; }
+        }
         let _ = ssa_add_value(s, SsaValue { op: op, a: v as! i32, imm: ins.a as u64, .. });
         var n: i64 = 0;
-        for i in 0..s.loads.len { let l = s.loads[i]; if l.op != 0x23 || l.disp != (ins.a as i64) { s.loads[n] = l; n += 1; } }
+        for i in 0..s.loads.len { let l = s.loads[i]; if l.op != 0x23 || l.disp != g { s.loads[n] = l; n += 1; } }
         s.loads.resize(n, SsaLoad {});
         s.state += 1;
-        ssa_remember(s, SsaLoad { op: 0x23, disp: ins.a as i64, value: v, .. });
+        ssa_remember(s, SsaLoad { op: 0x23, disp: g, value: v, .. });
         return;
     }
     if op == 0x45 || op == 0x50 { let v = ssa_pop(s); s.stack.push(ssa_compare(s, op + 1, v, ssa_const(s, 0))); return; }
@@ -2517,16 +2637,22 @@ fn ssa_select(s: Ssa&, p: i64, q: i64, cond: i64) -> i64 {
     return ssa_pure(s, SO_SELECT, if a.op == SO_CONST { a.ty } else { max(a.ty, b.ty) }, a.zero && b.zero, x, y, 0, 0, c);
 }
 
-// Finds what a loop assigns, gives those variables phis, and tells whether it writes memory.
-fn ssa_enter_loop(s: Ssa&, m: const wdec::Module&, header: i64) -> bool {
-    var writes = false;
+// Finds what a loop assigns, gives those variables phis, and filters s.loads for what the loop may write.
+fn ssa_enter_loop(s: Ssa&, m: const wdec::Module&, header: i64) {
+    var writes_mem = false;
+    var writes_gmask: u64 = 0;
+    var writes_ghi = false;
+    var has_call = false;
     var lowest = s.blocks[header].h - s.blocks[header].moved;
     let start = s.blocks[header].body;
     let end = start + s.blocks[header].body_len;
     for k in start..end {
         let b = s.body_pool[k];
         lowest = min(lowest, s.var_lowest[b]);
-        writes = writes || s.var_writes[b];
+        if s.var_writes_mem[b] { writes_mem = true; }
+        writes_gmask |= s.var_writes_gmask[b];
+        if s.var_writes_ghi[b] { writes_ghi = true; }
+        if s.var_calls[b] { has_call = true; }
     }
     // Only a local that the loop or something after it reads before writing it needs a phi.
     let words = s.var_words;
@@ -2546,7 +2672,17 @@ fn ssa_enter_loop(s: Ssa&, m: const wdec::Module&, header: i64) -> bool {
         }
     }
     for i in lowest..s.blocks[header].h { let _ = ssa_loop_phi(s, header, s.locals + i); }
-    return writes;
+    if writes_mem || writes_gmask != 0 || writes_ghi || has_call {
+        var n: i64 = 0;
+        for i in 0..s.loads.len {
+            let l = s.loads[i];
+            let keep = if l.op == 0x23 {
+                !has_call && (if l.disp < 64 { (writes_gmask >> (l.disp as u32) & 1) == 0 } else { !writes_ghi })
+            } else { !writes_mem };
+            if keep { s.loads[n] = l; n += 1; }
+        }
+        s.loads.resize(n, SsaLoad {});
+    }
 }
 
 // Finds what each block writes, and the locals whose value at its start something can read.
@@ -2562,8 +2698,14 @@ fn ssa_find_live(s: Ssa&, m: const wdec::Module&) {
     s.var_odd.resize(s.blocks.len * words, 0);
     s.var_live.clear();
     s.var_live.resize(s.blocks.len * words, 0);
-    s.var_writes.clear();
-    s.var_writes.resize(s.blocks.len, false);
+    s.var_writes_mem.clear();
+    s.var_writes_mem.resize(s.blocks.len, false);
+    s.var_writes_gmask.clear();
+    s.var_writes_gmask.resize(s.blocks.len, 0);
+    s.var_writes_ghi.clear();
+    s.var_writes_ghi.resize(s.blocks.len, false);
+    s.var_calls.clear();
+    s.var_calls.resize(s.blocks.len, false);
     s.var_lowest.clear();
     s.var_lowest.resize(s.blocks.len, 0);
     for b in s.order {
@@ -2584,9 +2726,24 @@ fn ssa_find_live(s: Ssa&, m: const wdec::Module&) {
                         if !ssa_steps_up(m, range.from, ip) { s.var_odd[at] |= bit; }
                     }
                     else if s.var_def[at] & bit == 0 { s.var_live[at] |= bit; }
-                } else if op == 0x11 { s.var_writes[b] = true; }
-                else if op == 0x10 { if s.writes[m.insns[ip].a] { s.var_writes[b] = true; } }
-                else if op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op == 0xFC0A || op == 0xFC0B || op >= 0xFD00 && ssa_stores(op) { s.var_writes[b] = true; }
+                } else if op == 0x11 || op == 0x13 || op == 0x14 || op == 0x15 {
+                    s.var_writes_mem[b] = true;
+                    s.var_writes_gmask[b] = ~(0 as u64);
+                    s.var_writes_ghi[b] = true;
+                    s.var_calls[b] = true;
+                } else if op == 0x10 {
+                    let f = m.insns[ip].a as i64;
+                    if s.writes_mem[f] { s.var_writes_mem[b] = true; }
+                    s.var_writes_gmask[b] |= s.writes_gmask[f];
+                    if s.writes_ghi[f] { s.var_writes_ghi[b] = true; }
+                    s.var_calls[b] = true;
+                } else if op == 0x24 {
+                    let g = m.insns[ip].a as i64;
+                    if g < 64 { s.var_writes_gmask[b] |= (1 as u64) << (g as u32); }
+                    else { s.var_writes_ghi[b] = true; }
+                } else if op >= 0x36 && op <= 0x3E || op == 0x40 || op >= 0xFC08 && op < 0xFD00 || op >= 0xFD00 && ssa_stores(op) || op >= 0xFE00 {
+                    s.var_writes_mem[b] = true;
+                }
             }
             r = range.next;
         }
@@ -3040,7 +3197,7 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
             }
             s.loads.clear();
         } else { ssa_merge_loads(s, b); }
-        if s.blocks[b].body_len > 0 && ssa_enter_loop(s, m, b) { s.loads.clear(); }
+        if s.blocks[b].body_len > 0 { ssa_enter_loop(s, m, b); }
         s.stack.clear();
         for _ in 0..s.blocks[b].h { s.stack.push(-1); }
         var r = s.blocks[b].first;

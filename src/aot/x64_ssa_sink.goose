@@ -68,8 +68,20 @@ fn sink_meet(s: const Ssa&, x: i64, y: i64) -> i64 {
 // Whether an instruction can change memory.
 fn sink_writes(s: const Ssa&, v: i64) -> bool {
     let x = s.values[v];
-    if x.op == SO_CALL { return x.scale == 1 || s.writes[x.imm as! i64]; }
+    if x.op == SO_CALL { return x.scale == 1 || s.writes_mem[x.imm as! i64]; }
     return x.op == SO_CAS || x.op == SO_COPY || x.op == SO_CLEAR || x.op == 0x40 || x.op == 0xFC0A || x.op == 0xFC0B || ssa_stores(x.op);
+}
+
+// Whether an instruction can change Wasm global g.
+fn sink_writes_global(s: const Ssa&, v: i64, g: i64) -> bool {
+    let x = s.values[v];
+    if x.op == 0x24 { return (x.imm as i64) == g; }
+    if x.op == SO_CALL {
+        if x.scale == 1 { return true; }
+        let f = x.imm as! i64;
+        return if g < 64 { (s.writes_gmask[f] >> (g as u32) & 1) != 0 } else { s.writes_ghi[f] };
+    }
+    return false;
 }
 
 // Whether something outside of the function can see that an instruction was reached.
@@ -138,6 +150,27 @@ fn sink_quiet(s: Ssa&, from: i64, to: i64) -> bool {
             if s.work.len > SINK_BLOCKS { return false; }
             s.marks[p] = s.mark;
             for at in s.blocks[p].lo..s.blocks[p].hi { if s.values[s.list[at]].live && sink_writes(s, s.list[at]) { return false; } }
+            s.work.push(p);
+        }
+    }
+    return true;
+}
+
+// Whether Wasm global g stays the same from the end of a block to the start of one that it dominates.
+fn sink_quiet_global(s: Ssa&, from: i64, to: i64, g: i64) -> bool {
+    s.mark += 1;
+    s.work.clear();
+    s.work.push(to);
+    var i: i64 = 0;
+    while i < s.work.len {
+        let b = s.work[i];
+        i += 1;
+        for j in 0..s.blocks[b].preds {
+            let p = s.pred_pool[s.blocks[b].pred + j];
+            if p == from || !ssa_reaches(s, p, b) || s.marks[p] == s.mark { continue; }
+            if s.work.len > SINK_BLOCKS { return false; }
+            s.marks[p] = s.mark;
+            for at in s.blocks[p].lo..s.blocks[p].hi { if s.values[s.list[at]].live && sink_writes_global(s, s.list[at], g) { return false; } }
             s.work.push(p);
         }
     }
@@ -370,6 +403,8 @@ fn ssa_sink(s: Ssa&) {
         let b = s.order[r];
         if !s.blocks[b].reached { continue; }
         var written = false; // whether something below in this block changes memory
+        var gwritten: u64 = 0; // globals 0..63 changed below in this block
+        var gwritten_hi = false; // whether a global >= 64 is changed below in this block
         var i = s.blocks[b].hi;
         while i > s.blocks[b].lo {
             i -= 1;
@@ -377,23 +412,41 @@ fn ssa_sink(s: Ssa&) {
             let x = s.values[v];
             if !x.live { continue; }
             let load = ssa_loads(x.op);
-            if load && x.uses == 0 && k.covered[v] {
+            let gget = x.op == 0x23;
+            if (load && k.covered[v] || gget) && x.uses == 0 {
                 s.values[v].live = false;
-                if x.a >= 0 { s.values[x.a].uses -= 1; }
+                if load && x.a >= 0 { s.values[x.a].uses -= 1; }
                 continue;
             }
             var place = b;
             let below = k.near[v];
             // Users that only this block leads to since a branch was decided may be below one that is above it.
-            if below >= 0 && below != b && ssa_dominates(s, b, below) && (load && k.covered[v] || !load && sink_simple(s, x)) && s.blocks[below].freq < s.blocks[b].freq * SINK_FREQ {
-                if !load { place = below; }
-                else if !written {
+            if below >= 0 && below != b && ssa_dominates(s, b, below) && s.blocks[below].freq < s.blocks[b].freq * SINK_FREQ {
+                if !load && !gget && sink_simple(s, x) { place = below; }
+                else if load && k.covered[v] && !written {
                     if from != b || to != below { from = b; to = below; quiet = sink_quiet(s, b, below); }
                     if quiet { place = below; }
+                } else if gget && s.blocks[below].depth <= s.blocks[b].depth {
+                    let g = x.imm as i64;
+                    let g_clean = if g < 64 { (gwritten >> (g as u32) & 1) == 0 } else { !gwritten_hi };
+                    if g_clean && sink_quiet_global(s, b, below, g) { place = below; }
                 }
             }
             if place != b { s.values[v].bb = place as! i32; k.moved.push(v); }
-            else if sink_writes(s, v) { written = true; }
+            else {
+                if sink_writes(s, v) { written = true; }
+                if x.op == 0x24 {
+                    let g = x.imm as i64;
+                    if g < 64 { gwritten |= (1 as u64) << (g as u32); } else { gwritten_hi = true; }
+                } else if x.op == SO_CALL {
+                    if x.scale == 1 { gwritten = ~(0 as u64); gwritten_hi = true; }
+                    else {
+                        let f = x.imm as! i64;
+                        gwritten |= s.writes_gmask[f];
+                        if s.writes_ghi[f] { gwritten_hi = true; }
+                    }
+                }
+            }
             if x.op == SO_CALL {
                 let is_cas = x.scale == 0 && (x.imm as i64) == s.cas_func;
                 for j in 0..x.b {
