@@ -5647,6 +5647,116 @@ def check_x64_hot_path_opts(aot: str, conf: str, cli: str, tmp: Path) -> None:
         assert st_oob == 1 and trap_oob == TRAP_OOB, (tag, st_oob, trap_oob)
 
 
+def check_x64_wave2_opts(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # 1. Unsigned max_u / signed min_s / max_s comparison folding in ssa_compare.
+    wat_ext = """(module
+      (memory 1)
+      (func (export "fold_extremes") (param $x i32) (result i32)
+        (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+        (local.set $a (select (local.get $x) (i32.const -1) (i32.le_u (local.get $x) (i32.const -1))))
+        (local.set $b (i32.gt_u (local.get $x) (i32.const -1)))
+        (local.set $c (i32.le_s (local.get $x) (i32.const 2147483647)))
+        (local.set $d (i32.lt_s (local.get $x) (i32.const -2147483648)))
+        (i32.add (i32.add (local.get $a) (local.get $b)) (i32.add (local.get $c) (local.get $d))))
+      (func (export "sentinel") (result i32) (i32.const 0)))"""
+    wasm_e = encode(conf, tmp, "wave2_ext", wat_ext)
+    so_e = tmp / "wave2_ext.so"
+    run([aot, str(wasm_e), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--function-map", "-o", str(so_e)])
+    if shutil.which("objdump"):
+        mp_e = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so_e}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+        assert len(mp_e) >= 2, mp_e
+        dis_e = run(["objdump", "-d", f"--start-address={hex(mp_e[0][0])}", f"--stop-address={hex(mp_e[1][0])}", str(so_e)]).stdout
+        assert "cmov" not in dis_e and "cmp" not in dis_e, dis_e
+    for x in (-2147483648, -1, 0, 1, 42, 2147483647):
+        want = int(run([cli, "run", str(wasm_e), "fold_extremes", f"i32:{x}"]).stdout.strip()[4:-1])
+        st, got = call_cdylib_i32(so_e, "fold_extremes", x)
+        assert st == 0 and got == want, (x, st, got, want)
+
+    # 2. PGO hot_insns accessor inlining (callee >140 Wasm insns due to cold error blocks,
+    # called across >4 hot sites) + SsaFwd 32-bit slot forwarding & SO_SELECT sfwd + high-pressure latch loop.
+    cold_pad = "\n".join(
+        f"        (local.set $t (i32.xor (i32.add (local.get $t) (i32.const {k})) (i32.mul (local.get $x) (i32.const {k + 3}))))"
+        for k in range(1, 32)
+    )
+    wat_pgo = f"""(module
+      (memory 1)
+      (func $cold_panic (param $c i32) (unreachable))
+      (func $hot_getter (param $x i32) (result i32)
+        (local $t i32)
+        (if (i32.gt_u (local.get $x) (i32.const 1000000)) (then
+{cold_pad}
+          (call $cold_panic (local.get $t))))
+        (i32.add (i32.load (i32.and (i32.shl (local.get $x) (i32.const 2)) (i32.const 4092))) (i32.const 3)))
+      (func $spill_callee (param $a i32) (result i32)
+        (i32.xor (i32.mul (local.get $a) (i32.const 17)) (i32.const 5)))
+      (func (export "run") (param $n i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (local $s0 i32) (local $s1 i32) (local $s2 i32) (local $s3 i32)
+        (local $s4 i32) (local $s5 i32) (local $s6 i32) (local $s7 i32)
+        (local $s8 i32) (local $s9 i32) (local $s10 i32) (local $s11 i32)
+        (local.set $s0 (i32.add (local.get $n) (i32.const 1)))
+        (local.set $s1 (i32.add (local.get $n) (i32.const 2)))
+        (local.set $s2 (i32.add (local.get $n) (i32.const 3)))
+        (local.set $s3 (i32.add (local.get $n) (i32.const 4)))
+        (local.set $s4 (i32.add (local.get $n) (i32.const 5)))
+        (local.set $s5 (i32.add (local.get $n) (i32.const 6)))
+        (local.set $s6 (i32.add (local.get $n) (i32.const 7)))
+        (local.set $s7 (i32.add (local.get $n) (i32.const 8)))
+        (local.set $s8 (i32.add (local.get $n) (i32.const 9)))
+        (local.set $s9 (i32.add (local.get $n) (i32.const 10)))
+        (local.set $s10 (i32.add (local.get $n) (i32.const 11)))
+        (local.set $s11 (i32.add (local.get $n) (i32.const 12)))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (i32.store (i32.and (i32.shl (local.get $i) (i32.const 2)) (i32.const 4092)) (local.get $i))
+          ;; 5 hot sites calling >140-Wasm-insn $hot_getter (hot_insns is tiny!)
+          (local.set $acc (i32.add (local.get $acc) (call $hot_getter (local.get $i))))
+          (local.set $acc (i32.add (local.get $acc) (call $hot_getter (i32.add (local.get $i) (i32.const 1)))))
+          (local.set $acc (i32.add (local.get $acc) (call $hot_getter (i32.add (local.get $i) (i32.const 2)))))
+          (local.set $acc (i32.add (local.get $acc) (call $hot_getter (i32.add (local.get $i) (i32.const 3)))))
+          (local.set $acc (i32.add (local.get $acc) (call $hot_getter (i32.add (local.get $i) (i32.const 4)))))
+          ;; Spilled min/max selects + high register pressure across a cold call
+          (if (i32.eq (i32.and (local.get $i) (i32.const 31)) (i32.const 31)) (then
+            (local.set $acc (i32.xor (local.get $acc) (call $spill_callee (local.get $s11))))))
+          (local.set $s0 (select (local.get $s0) (local.get $acc) (i32.lt_u (local.get $s0) (local.get $acc))))
+          (local.set $s1 (i32.xor (local.get $s1) (local.get $s0)))
+          (local.set $s2 (i32.add (local.get $s2) (local.get $s1)))
+          (local.set $s3 (i32.xor (local.get $s3) (local.get $s2)))
+          (local.set $s4 (i32.add (local.get $s4) (local.get $s3)))
+          (local.set $s5 (i32.xor (local.get $s5) (local.get $s4)))
+          (local.set $s6 (i32.add (local.get $s6) (local.get $s5)))
+          (local.set $s7 (i32.xor (local.get $s7) (local.get $s6)))
+          (local.set $s8 (i32.add (local.get $s8) (local.get $s7)))
+          (local.set $s9 (i32.xor (local.get $s9) (local.get $s8)))
+          (local.set $s10 (i32.add (local.get $s10) (local.get $s9)))
+          (local.set $s11 (select (local.get $s11) (local.get $s10) (i32.gt_u (local.get $s11) (local.get $s10))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (i32.xor (local.get $acc)
+          (i32.xor (i32.add (local.get $s0) (local.get $s5))
+                   (i32.add (local.get $s6) (local.get $s11))))))"""
+    wasm_p = encode(conf, tmp, "wave2_pgo", wat_pgo)
+    wants_p = {n: int(run([cli, "run", str(wasm_p), "run", f"i32:{n}"]).stdout.strip()[4:-1]) for n in (0, 1, 8, 64, 200)}
+    counts_p = tmp / "wave2_pgo.counts"
+    so_cnt = tmp / "wave2_pgo_cnt.so"
+    run([aot, str(wasm_p), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--count-blocks", str(counts_p), "-o", str(so_cnt)])
+    st_tr, got_tr = call_cdylib_i32(so_cnt, "run", 200)
+    assert st_tr == 0 and got_tr == wants_p[200], (st_tr, got_tr, wants_p[200])
+    so_pgo = tmp / "wave2_pgo.so"
+    run([aot, str(wasm_p), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--block-counts", str(counts_p), "--function-map", "-o", str(so_pgo)])
+    for n, want in wants_p.items():
+        st, got = call_cdylib_i32(so_pgo, "run", n)
+        assert st == 0 and got == want, (n, st, got, want)
+    # $hot_getter (func 1) must be inlined into all 5 hot sites in run (func 3) — no calls to func 1 remain in run!
+    if shutil.which("objdump"):
+        mp_p = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so_pgo}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+        f2a = {fid: addr for addr, fid in mp_p}
+        if 1 in f2a and 3 in f2a:
+            g_hex = f"{f2a[1]:x}"
+            dis_run = run(["objdump", "-d", f"--start-address={hex(f2a[3])}", str(so_pgo)]).stdout.split("<wtime_aot_abi_version>:")[0]
+            assert f"call   {g_hex}" not in dis_run and f"call\t{g_hex}" not in dis_run, (g_hex, dis_run[:2000])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -5657,6 +5767,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_x64_wave2_opts(aot, conf, cli, tmp)
         check_x64_hot_path_opts(aot, conf, cli, tmp)
         check_phi_swap_fwd(aot, conf, cli, tmp)
         check_hot_latch_spill_recovery(aot, conf, tmp)

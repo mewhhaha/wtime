@@ -962,7 +962,10 @@ fn ssa_emit_select(s: Ssa&, a: X64Asm&, v: i64, pos: i64, fwd: const SsaFwd&) {
     if x.ty == ST_INT && !ssa_is_gpr(to) || x.ty != ST_INT && !ssa_is_xmm(to) { s.failed = true; return; }
     if from != to { ssa_move(s, a, SsaMove { from: from, to: to, value: first, result: v, .. }); }
     var sfwd = fwd;
-    if from != to && ssa_is_gpr(to) { ssa_fwd_set_reg(sfwd, to, -1, false); }
+    if from != to && ssa_is_gpr(to) {
+        if x.ty == ST_INT && first >= 0 && s.values[first].ty == ST_INT { ssa_fwd_set_reg(sfwd, to, first, s.values[first].zero); }
+        else { ssa_fwd_set_reg(sfwd, to, -1, false); }
+    }
     var cc = ssa_condition(s, a, x.c, pos, sfwd);
     // Lowering chose the order so that both kinds of equality end up as `not equal or unordered`.
     let parity = cc == 0xFE || cc == 0xFD;

@@ -1707,10 +1707,17 @@ fn ssa_compare(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         var c = s.values[b].imm;
         if w32 { c = c & 0xFFFFFFFF; }
         var k = op - base;
-        // Unsigned comparisons with 0 and 1 are tests for zero.
+        // Unsigned comparisons with 0, 1, and max_u (plus signed min_s / max_s) fold or simplify.
+        let max_u: u64 = if w32 { 0xFFFFFFFF } else { ~(0 as u64) };
+        let max_s: u64 = if w32 { 0x7FFFFFFF } else { 0x7FFFFFFFFFFFFFFF };
+        let min_s: u64 = if w32 { 0x80000000 } else { 0x8000000000000000 };
         if c == 0 && k == 5 { k = 1; } else if c == 0 && k == 7 { k = 0; }
         else if c == 1 && k == 3 { k = 0; c = 0; } else if c == 1 && k == 9 { k = 1; c = 0; }
         else if c == 0 && k == 9 { return ssa_const(s, 1); } else if c == 0 && k == 3 { return ssa_const(s, 0); }
+        else if c == max_u && k == 7 { return ssa_const(s, 1); } else if c == max_u && k == 5 { return ssa_const(s, 0); }
+        else if c == max_u && k == 3 { k = 1; } else if c == max_u && k == 9 { k = 0; }
+        else if c == max_s && k == 6 { return ssa_const(s, 1); } else if c == max_s && k == 4 { return ssa_const(s, 0); }
+        else if c == min_s && k == 8 { return ssa_const(s, 1); } else if c == min_s && k == 2 { return ssa_const(s, 0); }
         op = base + k;
         b = ssa_const(s, c);
         let v = s.values[a];
