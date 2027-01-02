@@ -43,6 +43,7 @@ struct InlineCalleeInfo {
     eligible: bool = false,
     need_wrap: bool = false,
     insns_len: i64 = 0,
+    hot_insns: i64 = 0,
     calls: i64 = 0,
     hot_calls: i64 = 0, // calls executed in PGO (or all non-trap calls without PGO)
     total_locs: i64 = 0,
@@ -122,6 +123,7 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     var depth: i64 = 0;
     var calls: i64 = 0;
     var hot_calls: i64 = 0;
+    var hot_insns: i64 = 0;
     var need_wrap = false;
     var seen_branch = false;
     var has_loop = false;
@@ -131,6 +133,9 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     for ip in body.insns_start..(end - 1) {
         let ins = m.insns[ip];
         let op = ins.opcode;
+        if x64_counts.len == 0 || entry <= COUNT_ZERO || !count_takes(op) || (ins.aux > COUNT_ZERO && (ins.aux as i64) + 18 >= (entry as i64)) {
+            hot_insns += 1;
+        }
         if deep && op == 0x0E {
             for k in 0..wdec::pool_len(ins) { if (m.u32_pool[wdec::pool_start(ins) + k] as i64) == depth { need_wrap = true; } }
             if (ins.b as i64) == depth { need_wrap = true; }
@@ -204,6 +209,7 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     info.eligible = true;
     info.need_wrap = need_wrap;
     info.insns_len = body.insns_len;
+    info.hot_insns = hot_insns;
     info.calls = calls;
     info.hot_calls = hot_calls;
     info.total_locs = ty.len1 + body.locals_len;
@@ -292,7 +298,7 @@ fn inline_is_tail_site(m: const wdec::Module&, ip: i64, start: i64, end: i64, re
     return false;
 }
 
-fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64, small: bool = false, deep: bool = false, site: u8 = 0, hot: u8 = 0, caller_entry: u8 = 0, caller_len: i64 = 0, is_tail: bool = false, caller_has_calls: bool = true, hot_cnt: i64 = 0) -> bool {
+fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64, small: bool = false, deep: bool = false, site: u8 = 0, hot: u8 = 0, caller_entry: u8 = 0, caller_len: i64 = 0, is_tail: bool = false, caller_has_calls: bool = true, hot_cnt: i64 = 0, top_hot: u8 = 0, top_cnt: i64 = 0) -> bool {
     if !info.eligible { return false; }
     // Protect bare-leaf fast-path wrappers (callers with no non-tail non-leaf calls)
     // from absorbing non-leaf, looping, or large tail callees (which would add callee-saved
@@ -317,7 +323,11 @@ fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call
         // Tiny getters & bump-allocators whose only calls are dead panic/slow paths (hot_calls == 0)
         // inline cleanly at executed sites, unlocking dominating bit-test folding and eliminating call clobbers.
         if site > COUNT_ZERO && !info.has_loop && info.hot_calls == 0 && info.insns_len <= 72 { return true; }
-        if site > COUNT_ZERO && !info.has_loop && info.hot_calls == 0 && info.insns_len <= 115 && (caller_entry == COUNT_ZERO || (site as i64) + 18 >= (caller_entry as i64)) { return true; }
+        if site > COUNT_ZERO && (caller_entry == COUNT_ZERO || (site as i64) + 18 >= (caller_entry as i64)) {
+            if !info.has_loop && info.hot_calls == 0 && info.insns_len <= 360 && info.hot_insns <= 200 { return true; }
+            if info.calls == 0 && info.insns_len <= 140 && info.hot_insns <= 30 { return true; }
+            if !info.has_loop && info.hot_calls <= 1 && info.insns_len <= 48 && info.hot_insns <= 40 { return true; }
+        }
         if site > COUNT_ZERO && !info.has_loop && info.calls <= 1 && info.insns_len <= 28 { return true; }
         if site > COUNT_ZERO && info.insns_len <= INLINE_WARM && info.calls <= 2 { return true; }
         if site < hot { return false; }
@@ -328,9 +338,13 @@ fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call
             return (info.calls == 0 && info.insns_len <= 200) || (!info.has_loop && info.hot_calls == 0 && info.insns_len <= 115);
         }
         // Guard large callers (> 1600 Wasm insns) from absorbing another large non-leaf callee (keeps spills & L1i tight).
-        if caller_len > 1600 && info.insns_len > 160 && info.calls > 0 { return false; }
-        // Prevent giant hot callees (e.g. Scanner_Scan/Parser_nextToken) from cloning across many hot sites and thrashing L1I.
-        if info.insns_len > 140 && hot_cnt > 3 && info.insns_len * hot_cnt > 1400 { return false; }
+        let top_allow = top_hot != 0 && site >= top_hot && info.hot_insns <= 320 && info.hot_insns * top_cnt <= 8000;
+        if caller_len > 1600 && info.hot_insns > (if top_allow { 220 } else { 160 }) && (info.hot_calls > 0 || info.has_loop) { return false; }
+        // Prevent giant hot callees (e.g. Scanner_Scan/Parser_nextToken) from cloning across many hot sites and thrashing L1I,
+        // while allowing non-looping zero-hot-call accessors, thin 1-call wrappers, and very-hot (top_hot) callsites with bounded total footprint.
+        let getter_like = !info.has_loop && info.hot_calls == 0 && info.insns_len <= 480 && info.hot_insns <= 220;
+        let thin_wrap = !info.has_loop && info.hot_calls <= 1 && info.insns_len <= 420 && info.hot_insns <= 180 && info.hot_insns * hot_cnt <= 3600;
+        if !getter_like && !thin_wrap && !top_allow && info.hot_insns > 140 && hot_cnt > 3 && info.hot_insns * hot_cnt > 1400 { return false; }
         return true;
     }
     if deep && info.insns_len <= INLINE_DEEP && info.calls <= 2 { return true; }
@@ -348,8 +362,8 @@ fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call
     return false;
 }
 
-// The lowest level of the calls that make up nearly all executed ones, or 0 without counts.
-fn inline_hot_level(m: const wdec::Module&) -> u8 {
+// The lowest level of the calls that make up `share` of executed ones, or 0 without counts.
+fn inline_hot_level(m: const wdec::Module&, share: f64 = 0.93) -> u8 {
     if x64_counts.len == 0 { return 0; }
     var sums: f64[256] = [0.0; 256];
     var total = 0.0;
@@ -364,7 +378,7 @@ fn inline_hot_level(m: const wdec::Module&) -> u8 {
     }
     var level: i64 = 255;
     var sum = sums[255];
-    while level > COUNT_ONE && sum < total * 0.93 { level -= 1; sum += sums[level]; }
+    while level > COUNT_ONE && sum < total * share { level -= 1; sum += sums[level]; }
     return level as! u8;
 }
 
@@ -399,7 +413,8 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
     if !any_cand { return false; }
 
     if !cloned { inline_clone_module(m, out); }
-    let hot = if deep { inline_hot_level(out) } else { 0 as u8 };
+    let hot = if deep { inline_hot_level(out, 0.93) } else { 0 as u8 };
+    let top_hot = if hot != 0 { inline_hot_level(out, 0.75) } else { 0 as u8 };
     var cas_func: i64 = -1;
     var imp_f: i64 = 0;
     for imp in out.imports {
@@ -411,7 +426,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
         }
         imp_f += 1;
     }
-    let max_mod_growth: i64 = if hot != 0 { m.insns.len * 3 / 2 + 4500 } else if m.insns.len > 6000 { (m.insns.len * 3) / 4 } else { 4500 };
+    let max_mod_growth: i64 = if hot != 0 { m.insns.len * 2 + 4500 } else if m.insns.len > 6000 { (m.insns.len * 3) / 4 } else { 4500 };
     let max_locals: i64 = if deep { 2000 } else { 84 };
     let max_insns: i64 = if deep { 50000 } else { 4800 };
     var total_added: i64 = 0;
@@ -419,9 +434,11 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
 
     var hot_counts: i64[>..] = [];
     hot_counts.resize(nb, 0);
+    var top_counts: i64[>..] = [];
+    top_counts.resize(nb, 0);
     for pass in 0..(if hot != 0 { 3 } else { 2 }) {
         if total_added >= max_mod_growth { break; }
-        for i in 0..nb { call_counts[i] = 0; hot_counts[i] = 0; }
+        for i in 0..nb { call_counts[i] = 0; hot_counts[i] = 0; top_counts[i] = 0; }
         for bi in 0..nb {
             let b = out.bodies[bi];
             for ip in b.insns_start..(b.insns_start + b.insns_len) {
@@ -431,6 +448,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                     if cbi >= 0 && cbi < nb && cbi != bi {
                         call_counts[cbi] += 1;
                         if hot != 0 && ins.aux >= hot { hot_counts[cbi] += 1; }
+                        if top_hot != 0 && ins.aux >= top_hot { top_counts[cbi] += 1; }
                     }
                 }
             }
@@ -450,7 +468,22 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
         var new_insns: wdec::Instruction[>..] = [];
         var new_locs: wtype::ValType[>..] = [];
 
-        for bi in 0..nb {
+        // With PGO counts, visit hottest callers first so max_mod_growth budget goes to hot code.
+        var caller_order: i64[>..] = [];
+        if hot != 0 {
+            var keys: i64[>..] = [];
+            for bi in 0..nb {
+                let b = snap[bi];
+                let ce = count_first(out, b.insns_start, b.insns_start + b.insns_len) as i64;
+                keys.push(((255 - ce) << 32) | bi);
+            }
+            keys.sort();
+            for k in keys { caller_order.push(k & 0xFFFFFFFF); }
+        } else {
+            for bi in 0..nb { caller_order.push(bi); }
+        }
+
+        for bi in caller_order {
             if total_added >= max_mod_growth { break; }
             let caller = snap[bi];
             let caller_ty = out.subtypes[out.functions[bi]];
@@ -522,7 +555,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                 } else if op == 0x10 {
                     let cbi = (ins.a as i64) - imp_n;
                     if cbi >= 0 && cbi < nb && cbi != bi
-                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls, hot_counts[cbi]) {
+                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls, hot_counts[cbi], top_hot, top_counts[cbi]) {
                         will_inline = true;
                         break;
                     }
@@ -571,7 +604,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                     var do_it = false;
                     if cbi >= 0 && cbi < nb && cbi != bi {
                         let ci = infos[cbi];
-                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len + added_insns, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls, hot_counts[cbi])
+                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len + added_insns, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls, hot_counts[cbi], top_hot, top_counts[cbi])
                             && caller_nparams + new_locs.len + ci.total_locs <= max_locals
                             && added_insns + ci.insns_len <= max_added
                             && caller.insns_len + added_insns + ci.insns_len <= max_insns

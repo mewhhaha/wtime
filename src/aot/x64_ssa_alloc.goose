@@ -2002,9 +2002,9 @@ fn ssa_allocate(s: Ssa&) {
             cur = nxt;
         }
     }
-    // Split off a hot tail of a dead spilled interval back into the preceding GPR `r` when `r`
-    // is completely free and unclobbered across the tail and the weighted edge-move cost strictly
-    // drops (for example, a loop-latch block after cold side-paths that evict `r`).
+    // Split off a hot tail of a dead interval (spilled, XMM-spilled, or evicted GPR) back into an
+    // adjacent GPR `r` when `r` is completely free and unclobbered across the tail and the weighted
+    // edge-move cost strictly drops (e.g. a loop-latch block after cold side-paths that evict `r`).
     let words = s.ra_words;
     if words > 0 {
         for v in 0..s.ra_first.len {
@@ -2016,9 +2016,12 @@ fn ssa_allocate(s: Ssa&) {
             while cur >= 0 {
                 let nxt = s.ra_intervals[cur].next;
                 let cx = s.ra_intervals[cur];
-                if prev >= 0 && cx.reg < 0 && cx.point < 0 && cx.start >= 4 && cx.end - cx.start >= 8 {
-                    let r = s.ra_intervals[prev].reg;
-                    if r >= 0 && r < 16 {
+                if cx.point < 0 && cx.start >= 4 && cx.end - cx.start >= 4 {
+                    var r: i64 = if prev >= 0 { s.ra_intervals[prev].reg as i64 } else { -1 };
+                    if (r < 0 || r >= 16 || r == (cx.reg as i64)) && nxt >= 0 {
+                        r = s.ra_intervals[nxt].reg as i64;
+                    }
+                    if r >= 0 && r < 16 && r != (cx.reg as i64) && (((s.vol | s.ra_used) >> (r as u32)) & 1) != 0 {
                         var max_hi: i64 = cx.start as i64;
                         var ck = ssa_lower_bound(s.ra_clobbers[..], cx.start as i64);
                         while ck < s.ra_clobbers.len && s.ra_clobbers[ck] < (cx.end as i64) {
@@ -2027,6 +2030,16 @@ fn ssa_allocate(s: Ssa&) {
                                 if max_hi >= (cx.end as i64) { break; }
                             }
                             ck += 1;
+                        }
+                        if max_hi < (cx.end as i64) && s.ra_strong.len > 0 {
+                            var sk = ssa_lower_bound(s.ra_strong[..], cx.start as i64);
+                            while sk < s.ra_strong.len && s.ra_strong[sk] < (cx.end as i64) {
+                                if (s.ra_strong_masks[sk] >> (r as u32)) & 1 != 0 {
+                                    max_hi = max(max_hi, s.ra_strong[sk] + 1);
+                                    if max_hi >= (cx.end as i64) { break; }
+                                }
+                                sk += 1;
+                            }
                         }
                         if max_hi < (cx.end as i64) {
                             for other in s.ra_intervals {
@@ -2070,6 +2083,7 @@ fn ssa_allocate(s: Ssa&) {
                             }
                             if tail_start >= (cx.start as i64) && tail_start < (cx.end as i64)
                                 && !(bare_cut > 0 && ((s.pres >> (r as u32)) & 1) != 0 && tail_start < bare_cut) {
+                                let old_loc: i64 = if cx.reg >= 0 { cx.reg as i64 } else { LOC_SLOT + v };
                                 var delta = 0.0;
                                 var pos = tail_start;
                                 while pos < (cx.end as i64) {
@@ -2085,8 +2099,9 @@ fn ssa_allocate(s: Ssa&) {
                                             let single = ssa_succ_count(s, p) == 1;
                                             let ef = s.blocks[if single { p } else { b }].freq;
                                             let ploc = ssa_loc(s, v, p_end);
-                                            if ploc == r { delta -= ef; }
-                                            else if ploc >= LOC_SLOT { delta += ef; }
+                                            let c_new = if ploc == r { 0.0 } else if ploc >= 0 && ploc < 16 { 1.0 } else { 1.5 };
+                                            let c_old = if ploc == old_loc { 0.0 } else if ploc >= 0 && ploc < 16 && old_loc >= 0 && old_loc < 16 { 1.0 } else { 1.5 };
+                                            delta += ef * (c_new - c_old);
                                         }
                                     }
                                     let out_v = ssa_leaves(s, b, v);
@@ -2098,8 +2113,9 @@ fn ssa_allocate(s: Ssa&) {
                                         let t_in_tail = t_from >= tail_start && t_from < (cx.end as i64);
                                         if !t_in_tail && out_v && ssa_bit(s.ra_live_in[t * words..], g) {
                                             let tloc = ssa_loc(s, v, t_from);
-                                            if tloc == r { delta -= ef; }
-                                            else if tloc >= LOC_SLOT { delta += ef; }
+                                            let c_new = if tloc == r { 0.0 } else if tloc >= 0 && tloc < 16 { 1.0 } else { 1.5 };
+                                            let c_old = if tloc == old_loc { 0.0 } else if tloc >= 0 && tloc < 16 && old_loc >= 0 && old_loc < 16 { 1.0 } else { 1.5 };
+                                            delta += ef * (c_new - c_old);
                                         }
                                         var phi = s.blocks[t].phis;
                                         if phi >= 0 {
@@ -2108,8 +2124,9 @@ fn ssa_allocate(s: Ssa&) {
                                                 let px = s.values[phi];
                                                 if px.live && px.same < 0 && pi >= 0 && s.args[px.a + pi] == v {
                                                     let tloc = ssa_loc(s, phi, t_from);
-                                                    if tloc == r { delta -= ef; }
-                                                    else if tloc >= LOC_SLOT { delta += ef; }
+                                                    let c_new = if tloc == r { 0.0 } else if tloc >= 0 && tloc < 16 { 1.0 } else { 1.5 };
+                                                    let c_old = if tloc == old_loc { 0.0 } else if tloc >= 0 && tloc < 16 && old_loc >= 0 && old_loc < 16 { 1.0 } else { 1.5 };
+                                                    delta += ef * (c_new - c_old);
                                                 }
                                                 phi = px.next;
                                             }
@@ -2119,11 +2136,11 @@ fn ssa_allocate(s: Ssa&) {
                                 }
                                 if delta < -0.01 {
                                     if split_at == (cx.start as i64) {
-                                        s.ra_intervals[cur].reg = r;
+                                        s.ra_intervals[cur].reg = r as! i32;
                                         prev = cur;
                                     } else {
                                         let tail = ssa_split(s, cur, split_at);
-                                        s.ra_intervals[tail].reg = r;
+                                        s.ra_intervals[tail].reg = r as! i32;
                                         prev = tail;
                                     }
                                     cur = nxt;

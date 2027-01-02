@@ -120,6 +120,7 @@ fn ssa_spare(s: const Ssa&, pos: i64, moves: u32, clobber_free: u32 = 0) -> i64 
 struct SsaFwd {
     slot: i32[16] = [-1; 16],
     zero: bool[16] = [false; 16],
+    slot_wide: bool[16] = [false; 16],
     val: i32[16] = [-1; 16],
     vzero: bool[16] = [false; 16],
     val2: i32[16] = [-1; 16],
@@ -127,7 +128,11 @@ struct SsaFwd {
 }
 
 fn ssa_fwd_clear(fwd: SsaFwd&) {
-    for r in 0..16 { fwd.slot[r] = -1; fwd.val[r] = -1; fwd.val2[r] = -1; }
+    for r in 0..16 { fwd.slot[r] = -1; fwd.zero[r] = false; fwd.slot_wide[r] = false; fwd.val[r] = -1; fwd.val2[r] = -1; }
+}
+
+inline fn ssa_fwd_slot_ok(fwd: const SsaFwd&, r: i64, off: i32, wide: bool) -> bool {
+    return fwd.slot[r] == off && (if wide { fwd.slot_wide[r] } else { fwd.zero[r] });
 }
 
 inline fn ssa_fwd_has(fwd: const SsaFwd&, r: i64, v: i64, wide: bool) -> bool {
@@ -137,6 +142,7 @@ inline fn ssa_fwd_has(fwd: const SsaFwd&, r: i64, v: i64, wide: bool) -> bool {
 fn ssa_fwd_set_reg(fwd: SsaFwd&, d: i64, v: i64, vzero: bool) {
     fwd.slot[d] = -1;
     fwd.zero[d] = false;
+    fwd.slot_wide[d] = false;
     fwd.val[d] = v as! i32;
     fwd.vzero[d] = vzero;
     fwd.val2[d] = -1;
@@ -149,7 +155,7 @@ fn ssa_fwd_loc(s: const Ssa&, fwd: const SsaFwd&, v: i64, pos: i64) -> i64 {
     let off = ssa_offset(s, l);
     let wide = !s.values[v].zero;
     for r in 0..16 {
-        if (fwd.slot[r] == off && (wide || fwd.zero[r])) || ssa_fwd_has(fwd, r, v, wide) {
+        if ssa_fwd_slot_ok(fwd, r, off, wide) || ssa_fwd_has(fwd, r, v, wide) {
             return r;
         }
     }
@@ -165,20 +171,21 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
         let to_off = ssa_offset(s, m.to);
         var src: i64 = -1;
         for r in 0..16 {
-            if (fwd.slot[r] == from_off && (wide || fwd.zero[r])) || ssa_fwd_has(fwd, r, m.value, wide) { src = r; break; }
+            if ssa_fwd_slot_ok(fwd, r, from_off, wide) || ssa_fwd_has(fwd, r, m.value, wide) { src = r; break; }
         }
         if src >= 0 {
-            for r in 0..16 { if fwd.slot[r] == to_off { fwd.slot[r] = -1; } }
+            for r in 0..16 { if fwd.slot[r] == to_off { fwd.slot[r] = -1; fwd.slot_wide[r] = false; } }
             x64_mov_mr(a, true, RSP, to_off, src as! u8);
             return;
         }
         if spare >= 0 {
             s.ra_emit_vol |= (1 as u32) << (spare as! u32);
             x64_mov_rm(a, wide, spare as! u8, RSP, from_off);
-            for r in 0..16 { if fwd.slot[r] == to_off { fwd.slot[r] = -1; } }
+            for r in 0..16 { if fwd.slot[r] == to_off { fwd.slot[r] = -1; fwd.slot_wide[r] = false; } }
             x64_mov_mr(a, true, RSP, to_off, spare as! u8);
             fwd.slot[spare] = to_off;
             fwd.zero[spare] = !wide;
+            fwd.slot_wide[spare] = true;
             fwd.val[spare] = if m.value >= 0 { m.value as! i32 } else { -1 };
             fwd.vzero[spare] = !wide;
             fwd.val2[spare] = -1;
@@ -192,16 +199,22 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
             return;
         }
     }
+    if m.from > -10 && ssa_is_gpr(m.from) && ssa_is_memory(m.to) && m.value >= 0 && v.ty == ST_INT {
+        let to_off = ssa_offset(s, m.to);
+        if fwd.slot[m.from as i64] == to_off && fwd.slot_wide[m.from as i64] {
+            return;
+        }
+    }
     if m.from > -10 && ssa_is_memory(m.from) && ssa_is_gpr(m.to) && v.ty == ST_INT {
         let off = ssa_offset(s, m.from);
         let dst = m.to as i64;
-        if (fwd.slot[dst] == off && (wide || fwd.zero[dst])) || (m.value >= 0 && ssa_fwd_has(fwd, dst, m.value, wide)) {
+        if ssa_fwd_slot_ok(fwd, dst, off, wide) || (m.value >= 0 && ssa_fwd_has(fwd, dst, m.value, wide)) {
             return;
         }
         var src: i64 = -1;
         var from_slot = false;
         for r in 0..16 {
-            if fwd.slot[r] == off && (wide || fwd.zero[r]) {
+            if ssa_fwd_slot_ok(fwd, r, off, wide) {
                 src = r;
                 from_slot = true;
                 if r == dst { break; }
@@ -214,7 +227,9 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
             m.from = src;
             ssa_move(s, a, m);
             let src_z = if from_slot { fwd.zero[src] } else if fwd.val[src] == m.value { fwd.vzero[src] } else { fwd.vzero2[src] };
-            fwd.slot[dst] = if from_slot && (wide || fwd.zero[src]) { off } else if wide || fwd.zero[src] { fwd.slot[src] } else { -1 };
+            let keep_slot = wide || fwd.zero[src];
+            fwd.slot[dst] = if from_slot && keep_slot { off } else if keep_slot { fwd.slot[src] } else { -1 };
+            fwd.slot_wide[dst] = if keep_slot { fwd.slot_wide[src] } else { false };
             fwd.zero[dst] = !wide || fwd.zero[src];
             fwd.val[dst] = if m.value >= 0 { m.value as! i32 } else { -1 };
             fwd.vzero[dst] = !wide || src_z;
@@ -229,8 +244,11 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
     if ssa_is_gpr(m.to) {
         let dst = m.to as i64;
         if m.from > -10 && ssa_is_memory(m.from) && v.ty == ST_INT {
-            fwd.slot[dst] = if wide { ssa_offset(s, m.from) } else { -1 };
+            let off = ssa_offset(s, m.from);
+            fwd.slot[dst] = off;
             fwd.zero[dst] = !wide;
+            fwd.slot_wide[dst] = wide || (m.value >= 0 && v.zero && !ssa_on_stack(s, m.value)
+                && (off as i64) >= s.ra_out_bytes && (off as i64) < s.ra_frame);
             fwd.val[dst] = if m.value >= 0 { m.value as! i32 } else { -1 };
             fwd.vzero[dst] = !wide;
             fwd.val2[dst] = -1;
@@ -238,7 +256,9 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
         } else if m.from > -10 && ssa_is_gpr(m.from) && v.ty == ST_INT {
             let src = m.from as i64;
             if dst != src {
-                fwd.slot[dst] = if wide || fwd.zero[src] { fwd.slot[src] } else { -1 };
+                let keep_slot = wide || fwd.zero[src];
+                fwd.slot[dst] = if keep_slot { fwd.slot[src] } else { -1 };
+                fwd.slot_wide[dst] = if keep_slot { fwd.slot_wide[src] } else { false };
                 fwd.zero[dst] = !wide || fwd.zero[src];
                 let src_has_z = if fwd.val[src] == m.value { fwd.vzero[src] } else if fwd.val2[src] == m.value { fwd.vzero2[src] } else { false };
                 if m.value >= 0 {
@@ -251,7 +271,7 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
                 fwd.vzero2[dst] = false;
             } else {
                 if !wide {
-                    if !fwd.zero[dst] { fwd.slot[dst] = -1; }
+                    if !fwd.zero[dst] { fwd.slot[dst] = -1; fwd.slot_wide[dst] = false; }
                     fwd.zero[dst] = true;
                 }
                 let prev_z = if fwd.val[dst] == m.value { fwd.vzero[dst] } else if fwd.val2[dst] == m.value { fwd.vzero2[dst] } else { false };
@@ -262,6 +282,8 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
             }
         } else {
             fwd.slot[dst] = -1;
+            fwd.zero[dst] = false;
+            fwd.slot_wide[dst] = false;
             fwd.val[dst] = -1;
             fwd.vzero[dst] = false;
             fwd.val2[dst] = -1;
@@ -269,11 +291,12 @@ fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) 
         }
     } else if ssa_is_memory(m.to) {
         let off = ssa_offset(s, m.to);
-        for r in 0..16 { if fwd.slot[r] == off { fwd.slot[r] = -1; } }
+        for r in 0..16 { if fwd.slot[r] == off { fwd.slot[r] = -1; fwd.slot_wide[r] = false; } }
         if m.from > -10 && ssa_is_gpr(m.from) && v.ty == ST_INT {
             let src = m.from as i64;
             fwd.slot[src] = off;
             fwd.zero[src] = v.zero;
+            fwd.slot_wide[src] = true;
             if m.value >= 0 {
                 let prev_z = if fwd.val[src] == m.value { fwd.vzero[src] } else if fwd.val2[src] == m.value { fwd.vzero2[src] } else { false };
                 fwd.val[src] = m.value as! i32;
@@ -310,7 +333,10 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
         let x = s.ra_batch[k];
         let redundant_reg = x.from > -10 && x.value >= 0 && ssa_is_gpr(x.to)
             && s.values[x.value].ty == ST_INT && ssa_fwd_has(fwd, x.to as i64, x.value, !s.values[x.value].zero);
-        if ssa_same_place(s, x.from, x.to) || redundant_reg {
+        let redundant_store = x.from > -10 && x.value >= 0 && ssa_is_gpr(x.from) && ssa_is_memory(x.to)
+            && s.values[x.value].ty == ST_INT
+            && fwd.slot[x.from as i64] == ssa_offset(s, x.to) && fwd.slot_wide[x.from as i64];
+        if ssa_same_place(s, x.from, x.to) || redundant_reg || redundant_store {
             if ssa_is_gpr(x.to) { written |= (1 as u32) << (x.to as! u32); }
             s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
             s.ra_batch.pop();
@@ -1521,7 +1547,7 @@ fn ssa_emit_ops(
                 ssa_fwd_set_reg(fwd, to, v, s.values[s.values[v].a].imm <= 0xFFFFFFFF);
             } else if ssa_is_memory(to) {
                 let off = ssa_offset(s, to);
-                for r in 0..16 { if fwd.slot[r] == off { fwd.slot[r] = -1; } }
+                for r in 0..16 { if fwd.slot[r] == off { fwd.slot[r] = -1; fwd.slot_wide[r] = false; } }
             }
         } else if c.clobber == 0 && c.defs_len <= 1 && (c.defs_len == 0 || s.ra_defs[c.defs].fixed == -1) && (
             c.op == SO_LEA || c.op == SO_BORROW || c.op == SO_SWAP || (ssa_loads(c.op) && c.op <= 0xFD00) || c.op == 0x23 || ssa_compares(c.op)
@@ -1553,6 +1579,7 @@ fn ssa_emit_ops(
                 } else if fwd.slot[r] >= 0 && (fwd.slot[r] as i64) < s.ra_out_bytes {
                     fwd.slot[r] = -1;
                     fwd.zero[r] = false;
+                    fwd.slot_wide[r] = false;
                 }
             }
             for d in c.defs..c.defs + c.defs_len {
@@ -1580,6 +1607,7 @@ fn ssa_emit_ops(
                 } else if fwd.slot[r] >= 0 && (fwd.slot[r] as i64) < s.ra_out_bytes {
                     fwd.slot[r] = -1;
                     fwd.zero[r] = false;
+                    fwd.slot_wide[r] = false;
                 }
             }
             for d in c.defs..c.defs + c.defs_len {
