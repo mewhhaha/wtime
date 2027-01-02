@@ -1968,7 +1968,18 @@ fn ssa_find_writes(s: Ssa&, m: const wdec::Module&) {
     let total = (m.imported_funcs as i64) + m.bodies.len;
     s.writes.clear();
     s.writes.resize(total, false);
-    for f in 0..m.imported_funcs as i64 { s.writes[f] = true; }
+    s.writes_mem.clear();
+    s.writes_mem.resize(total, false);
+    s.writes_gmask.clear();
+    s.writes_gmask.resize(total, 0);
+    s.writes_ghi.clear();
+    s.writes_ghi.resize(total, false);
+    for f in 0..m.imported_funcs as i64 {
+        s.writes[f] = true;
+        s.writes_mem[f] = true;
+        s.writes_gmask[f] = ~(0 as u64);
+        s.writes_ghi[f] = true;
+    }
     var from: i64[>..] = [];
     var to: i64[>..] = [];
     for body, i in m.bodies {
@@ -1976,8 +1987,21 @@ fn ssa_find_writes(s: Ssa&, m: const wdec::Module&) {
         for ip in body.insns_start..body.insns_start + body.insns_len {
             let op = m.insns[ip].opcode;
             if op == 0x10 { from.push(f); to.push(m.insns[ip].a as i64); }
-            else if op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15
-                || op >= 0xFC08 && op < 0xFD00 || op == 0xFD0B || op >= 0xFD58 && op <= 0xFD5B || op >= 0xFE00 { s.writes[f] = true; }
+            else if op == 0x24 {
+                s.writes[f] = true;
+                let g = m.insns[ip].a as i64;
+                if g < 64 { s.writes_gmask[f] |= (1 as u64) << (g as u32); }
+                else { s.writes_ghi[f] = true; }
+            } else if op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15 {
+                s.writes[f] = true;
+                s.writes_mem[f] = true;
+                s.writes_gmask[f] = ~(0 as u64);
+                s.writes_ghi[f] = true;
+            } else if op >= 0x36 && op <= 0x3E || op == 0x40
+                || op >= 0xFC08 && op < 0xFD00 || op == 0xFD0B || op >= 0xFD58 && op <= 0xFD5B || op >= 0xFE00 {
+                s.writes[f] = true;
+                s.writes_mem[f] = true;
+            }
         }
     }
     var changed = true;
@@ -1985,7 +2009,13 @@ fn ssa_find_writes(s: Ssa&, m: const wdec::Module&) {
         changed = false;
         var k = from.len - 1;
         while k >= 0 {
-            if s.writes[to[k]] && !s.writes[from[k]] { s.writes[from[k]] = true; changed = true; }
+            let u = from[k];
+            let v = to[k];
+            if s.writes[v] && !s.writes[u] { s.writes[u] = true; changed = true; }
+            if s.writes_mem[v] && !s.writes_mem[u] { s.writes_mem[u] = true; changed = true; }
+            let next_gm = s.writes_gmask[u] | s.writes_gmask[v];
+            if next_gm != s.writes_gmask[u] { s.writes_gmask[u] = next_gm; changed = true; }
+            if s.writes_ghi[v] && !s.writes_ghi[u] { s.writes_ghi[u] = true; changed = true; }
             k -= 1;
         }
     }
@@ -2057,6 +2087,9 @@ fn ssa_body(s: Ssa&, a: X64Asm&, m: const wdec::Module&, bi: i64, func_lbls: con
         ssa_start_module(s, a, m, stack_trap, library);
         s.dispatch.append(dispatch);
         s.writes.resize(func_lbls.len, true);
+        s.writes_mem.resize(func_lbls.len, true);
+        s.writes_gmask.resize(func_lbls.len, ~(0 as u64));
+        s.writes_ghi.resize(func_lbls.len, true);
         s.labels.append(fast_lbls);
         for t, i in m.functions {
             if !ssa_signature(m, m.subtypes[t], if library { SSA_LIBRARY_RESULTS } else { 5 }) { s.labels[(m.imported_funcs as i64) + i] = -1; }

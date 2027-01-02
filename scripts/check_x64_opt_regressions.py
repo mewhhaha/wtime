@@ -5757,6 +5757,177 @@ def check_x64_wave2_opts(aot: str, conf: str, cli: str, tmp: Path) -> None:
             assert f"call   {g_hex}" not in dis_run and f"call\t{g_hex}" not in dis_run, (g_hex, dis_run[:2000])
 
 
+def check_x64_wave3_opts(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    """Verify Wave 3 x64 AOT optimizations: bare-prefix XMM shrink-wrapping, multi-block epilogue
+    splitting + self-operand identities, redundant global.set / global.get sinking, memory32
+    non-wrapping i32.add address folding, multi-block loop 64-bit imm hoisting, and span-exact
+    head/tail-split latch recovery."""
+    wat_w3 = """(module
+      (memory 2)
+      (global $g0 (mut i32) (i32.const 10))
+      (global $g1 (mut i32) (i32.const 20))
+      (global $g2 (mut i32) (i32.const 30))
+      (func $cold_slow (param $a i32) (param $b i32) (param $c i32) (param $d i32) (param $e i32) (result i32)
+        (global.set $g0 (i32.add (global.get $g0) (i32.const 1)))
+        (i32.store (i32.const 0) (local.get $a))
+        (i32.add (i32.add (local.get $a) (local.get $b))
+          (i32.add (local.get $c) (i32.add (local.get $d) (local.get $e)))))
+      (func $cold_clean (param $x i32)
+        (global.set $g1 (i32.add (global.get $g1) (local.get $x)))
+        (i32.store (i32.const 4) (local.get $x)))
+      ;; 1. 5-param early-return fast path needing >7 GPRs -> bare-prefix XMM shrink-wrapping.
+      (func $bare_xmm_5p (export "bare_xmm_5p") (param $p0 i32) (param $p1 i32) (param $p2 i32) (param $p3 i32) (param $p4 i32) (result i32)
+        (local $t0 i32) (local $t1 i32) (local $t2 i32)
+        (local.set $t0 (i32.load offset=0x5000 (local.get $p2)))
+        (local.set $t1 (i32.load offset=0x5004 (local.get $p2)))
+        (local.set $t2 (i32.add (local.get $t0) (local.get $t1)))
+        (if (i32.lt_u (local.get $p4) (local.get $t2)) (then
+          (return (i32.add (local.get $t2) (local.get $p4)))))
+        (call $cold_slow (local.get $p0) (local.get $p1) (local.get $p2) (local.get $p3) (local.get $p4)))
+      ;; 2. Region-epilogue function: cold call rejoins 2-block (SO_BRANCH -> SO_RET) watermark check.
+      (func $region_epilogue (export "region_epilogue") (param $a i32) (param $flag i32) (result i32)
+        (local $s0 i32) (local $s1 i32) (local $s2 i32) (local $cur i32) (local $res i32)
+        (local.set $s0 (global.get $g0))
+        (local.set $s1 (global.get $g1))
+        (local.set $s2 (global.get $g2))
+        (global.set $g2 (i32.const -1))
+        (local.set $res (i32.add (local.get $a) (i32.const 7)))
+        (if (local.get $flag) (then
+          (local.set $res (call $cold_slow (local.get $a) (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4)))))
+        (local.set $cur (global.get $g2))
+        (if (i32.or (i32.xor (global.get $g0) (local.get $s0))
+                    (i32.xor (global.get $g1) (local.get $s1))) (then
+          (call $cold_clean (local.get $s0))))
+        (global.set $g2 (select (local.get $cur) (local.get $s2) (i32.lt_u (local.get $cur) (local.get $s2))))
+        (local.get $res))
+      ;; 3. Memory32 non-wrapping i32.add(h, 0x5000) folding & CSE + wrapping safety check.
+      (func $addr_fold_cse (export "addr_fold_cse") (param $h i32) (result i32)
+        (local $v1 i32) (local $v2 i32) (local $v3 i32)
+        (local.set $v1 (i32.load offset=0x5000 (local.get $h)))
+        (local.set $v2 (i32.load (i32.add (local.get $h) (i32.const 0x5000))))
+        (i32.store (i32.const 8) (local.get $v1))
+        (local.set $v3 (i32.load offset=4 (i32.add (local.get $h) (i32.const 0x5000))))
+        (i32.add (local.get $v1) (i32.add (local.get $v2) (local.get $v3))))
+      (func $addr_wrap_safe (param $h i32) (result i32)
+        ;; Without a dominating non-trapping access at h+0x5000, h=0xFFFFB000 wraps to 0!
+        (i32.load (i32.add (local.get $h) (i32.const 0x5000))))
+      ;; 4. Redundant global.set elision + self-operand identities + call-free loop global.get.
+      (func $gset_and_self (param $x i32) (param $n i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (global.set $g2 (local.get $x))
+        (global.set $g2 (local.get $x))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (i32.store (i32.const 16) (local.get $i))
+          (local.set $acc (i32.add (local.get $acc)
+            (i32.add (global.get $g2)
+              (i32.add (i32.xor (local.get $x) (local.get $x))
+                (i32.sub (i32.and (local.get $x) (local.get $x)) (i32.or (local.get $x) (local.get $x)))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (local.get $acc))
+      ;; 5. Unrolled/multi-block call-free hash loop hoisting 64-bit imm out of loop.
+      (func $hash_hoist (export "hash_hoist") (param $ptr i32) (param $len i32) (result i32)
+        (local $i i32) (local $h i64)
+        (local.set $h (i64.extend_i32_u (local.get $len)))
+        (if (i32.ge_u (local.get $len) (i32.const 8)) (then
+          (block $done (loop $lp
+            (local.set $h (i64.mul (i64.xor (local.get $h) (i64.load (i32.add (local.get $ptr) (local.get $i))))
+              (i64.const 0x517cc1b727220a95)))
+            (local.set $i (i32.add (local.get $i) (i32.const 8)))
+            (br_if $lp (i32.lt_u (local.get $i) (local.get $len)))))))
+        (i32.wrap_i64 (i64.xor (local.get $h) (i64.shr_u (local.get $h) (i64.const 32)))))
+      ;; 6. Multi-branch loop latch exercising span-exact head/tail-split recovery.
+      (func $head_tail_latch (param $n i32) (result i32)
+        (local $i i32) (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+        (local $e i32) (local $f i32) (local $g i32) (local $h i32) (local $acc i32)
+        (local.set $a (i32.const 11)) (local.set $b (i32.const 23))
+        (local.set $c (i32.const 37)) (local.set $d (i32.const 53))
+        (local.set $e (i32.const 71)) (local.set $f (i32.const 89))
+        (local.set $g (i32.const 101)) (local.set $h (i32.const 127))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.eqz (i32.and (local.get $i) (i32.const 3))) (then
+            (local.set $acc (i32.add (local.get $acc) (i32.add (local.get $a) (local.get $b))))
+          ) (else
+            (if (i32.eq (i32.and (local.get $i) (i32.const 15)) (i32.const 15)) (then
+              (local.set $acc (i32.xor (local.get $acc)
+                (call $cold_slow (local.get $c) (local.get $d) (local.get $e) (local.get $f) (local.get $g))))
+            ) (else
+              (local.set $acc (i32.add (local.get $acc) (i32.xor (local.get $c) (local.get $h))))))))
+          (local.set $a (i32.add (local.get $a) (i32.const 1)))
+          (local.set $h (i32.xor (local.get $h) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (i32.add (local.get $acc) (i32.add (local.get $e) (local.get $f))))
+      (func (export "run") (param $n i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (i32.store (i32.const 0) (i32.const 0x1234))
+        (i32.store (i32.const 0x5010) (i32.const 100))
+        (i32.store (i32.const 0x5014) (i32.const 200))
+        (i64.store (i32.const 64) (i64.const 0x0102030405060708))
+        (i64.store (i32.const 72) (i64.const 0x1112131415161718))
+        (i64.store (i32.const 80) (i64.const 0x2122232425262728))
+        (i64.store (i32.const 88) (i64.const 0x3132333435363738))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $acc (i32.xor (local.get $acc)
+            (call $bare_xmm_5p (local.get $i) (i32.const 3) (i32.const 16) (i32.const 5)
+              (select (i32.const 500) (i32.const 10) (i32.eq (i32.and (local.get $i) (i32.const 31)) (i32.const 31))))))
+          (local.set $acc (i32.xor (local.get $acc)
+            (call $region_epilogue (local.get $i) (i32.eq (i32.and (local.get $i) (i32.const 31)) (i32.const 31)))))
+          (local.set $acc (i32.add (local.get $acc) (call $addr_fold_cse (i32.const 16))))
+          (local.set $acc (i32.add (local.get $acc) (call $addr_wrap_safe (i32.const 0xFFFFB000))))
+          (local.set $acc (i32.add (local.get $acc) (call $gset_and_self (local.get $i) (i32.const 8))))
+          (local.set $acc (i32.xor (local.get $acc) (call $hash_hoist (i32.const 64) (i32.const 32))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (i32.xor (local.get $acc) (call $head_tail_latch (local.get $n)))))"""
+    wasm_w3 = encode(conf, tmp, "wave3_opts", wat_w3)
+    wants_w3 = {n: int(run([cli, "run", str(wasm_w3), "run", f"i32:{n}"]).stdout.strip()[4:-1]) for n in (0, 1, 16, 40, 100)}
+    counts_w3 = tmp / "wave3_opts.counts"
+    so_cnt = tmp / "wave3_cnt.so"
+    run([aot, str(wasm_w3), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--count-blocks", str(counts_w3), "-o", str(so_cnt)])
+    st_tr, got_tr = call_cdylib_i32(so_cnt, "run", 100)
+    assert st_tr == 0 and got_tr == wants_w3[100], (st_tr, got_tr, wants_w3[100])
+    so_pgo = tmp / "wave3_pgo.so"
+    run([aot, str(wasm_w3), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--block-counts", str(counts_w3), "--function-map", "-o", str(so_pgo)])
+    for n, want in wants_w3.items():
+        st, got = call_cdylib_i32(so_pgo, "run", n)
+        assert st == 0 and got == want, (n, st, got, want)
+    # Also test without PGO (generic whole-program & non-whole-program) to ensure soundness in all modes!
+    so_nopgo = tmp / "wave3_nopgo.so"
+    run([aot, str(wasm_w3), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(so_nopgo)])
+    for n, want in wants_w3.items():
+        st, got = call_cdylib_i32(so_nopgo, "run", n)
+        assert st == 0 and got == want, ("nopgo", n, st, got, want)
+    # Verify codegen invariants on non-inlined cdylib without whole-program inlining hiding the callees:
+    so_code = tmp / "wave3_code.so"
+    run([aot, str(wasm_w3), "--backend", "x64", "--cdylib", "--guard-pages", "--function-map", "-o", str(so_code)])
+    if shutil.which("objdump"):
+        mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so_code}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+        f2a = {fid: addr for addr, fid in mp}
+        uniq_a = sorted(set(a for a, _ in mp))
+        def dis_fn(fid: int) -> str:
+            a = f2a[fid]
+            idx = uniq_a.index(a)
+            stop = uniq_a[idx + 1] if idx + 1 < len(uniq_a) else a + 0x200
+            return run(["objdump", "-d", f"--start-address={hex(a)}", f"--stop-address={hex(min(stop, a + 0x200))}", str(so_code)]).stdout
+        # func 2 = $bare_xmm_5p: bare entry (no push %rbx at entry!)
+        d_bare = [l for l in dis_fn(2).splitlines() if "\t" in l]
+        assert d_bare and "push" not in d_bare[0], ("bare_xmm_5p should have bare entry", d_bare[:8])
+        # func 3 = $region_epilogue: multi-block epilogue cloned + xor folded -> bare entry!
+        d_reg = [l for l in dis_fn(3).splitlines() if "\t" in l]
+        assert d_reg and "push" not in d_reg[0], ("region_epilogue should have bare entry", d_reg[:8])
+        # func 4 = $addr_fold_cse: 0x5000 folded (no lea 0x5000 / add $0x5000) and CSE'd (at most 1 0x5000 load + 1 0x5004 load)
+        d_addr = dis_fn(4)
+        assert "0x5000(" in d_addr and "add    $0x5000" not in d_addr and "lea    0x5000(" not in d_addr, d_addr
+        assert d_addr.count("0x5000(%r12") == 1, ("expected 0x5000 CSE to 1 load", d_addr)
+        # func 7 = $hash_hoist: 64-bit imm hoisted to preheader (<= 1 movabs of 0x517cc1b727220a95)
+        d_hash = dis_fn(7)
+        assert d_hash.count("0x517cc1b727220a95") == 1, ("expected 64-bit imm hoisted to 1 movabs", d_hash)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -5767,6 +5938,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_x64_wave3_opts(aot, conf, cli, tmp)
         check_x64_wave2_opts(aot, conf, cli, tmp)
         check_x64_hot_path_opts(aot, conf, cli, tmp)
         check_phi_swap_fwd(aot, conf, cli, tmp)
