@@ -2513,6 +2513,7 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
             a.code.push(2);
             x64_jcc(a, CC_E, l_loop64);
         }
+        x64_sub_ri(a, true, RCX, 128);
         x64_bind(a, l_loop128);
         a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x03]);       // vmovdqu ymm0, [r11]
         a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x4b, 0x20]); // vmovdqu ymm1, [r11+32]
@@ -2525,11 +2526,32 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
         x64_add_ri(a, true, R11, 128);
         x64_add_ri(a, true, RDI, 128);
         x64_sub_ri(a, true, RCX, 128);
-        x64_cmp_ri(a, true, RCX, 128);
         x64_jcc(a, CC_AE, l_loop128);
-        a.code.append([0xc5, 0xf8, 0x77]); // vzeroupper
+        x64_add_ri(a, true, RCX, 128);
+        let l_avx_lt64 = x64_new_label(a);
         x64_cmp_ri(a, true, RCX, 64);
-        x64_jcc(a, CC_BE, l_dispatch);
+        x64_jcc(a, CC_B, l_avx_lt64);
+        a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x03]);       // vmovdqu ymm0, [r11]
+        a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x4b, 0x20]); // vmovdqu ymm1, [r11+32]
+        a.code.append([0xc5, 0xfe, 0x7f, 0x07]);             // vmovdqu [rdi], ymm0
+        a.code.append([0xc5, 0xfe, 0x7f, 0x4f, 0x20]);       // vmovdqu [rdi+32], ymm1
+        x64_add_ri(a, true, R11, 64);
+        x64_add_ri(a, true, RDI, 64);
+        x64_sub_ri(a, true, RCX, 64);
+        x64_bind(a, l_avx_lt64);
+        let l_avx_done = x64_new_label(a);
+        x64_cmp_ri(a, true, RCX, 32);
+        x64_jcc(a, CC_B, l_avx_done);
+        a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x03]);       // vmovdqu ymm0, [r11]
+        a.code.append([0xc5, 0xfe, 0x7f, 0x07]);             // vmovdqu [rdi], ymm0
+        x64_add_ri(a, true, R11, 32);
+        x64_add_ri(a, true, RDI, 32);
+        x64_sub_ri(a, true, RCX, 32);
+        x64_bind(a, l_avx_done);
+        a.code.append([0xc5, 0xf8, 0x77]); // vzeroupper
+        x64_test_rr(a, true, RCX, RCX);
+        x64_jcc(a, CC_E, l_done);
+        x64_jmp(a, l_dispatch);
     }
     x64_bind(a, l_loop64);
     x64_movdqu_rm(a, 0, R11, 0);

@@ -231,6 +231,11 @@ fn ssa_find_tails(s: Ssa&, m: const wdec::Module&) {
     }
 }
 
+inline fn ssa_defer_pred(s: const Ssa&, p: i64, best_freq: f64, best_not_rare: bool) -> bool {
+    if best_not_rare && ssa_rare(s, p) { return true; }
+    return best_freq > 0.0 && s.blocks[p].freq < best_freq * 0.25;
+}
+
 // Chooses the order of the blocks: a block follows one that goes to it where
 // possible, loops stay together and rare blocks come last.
 fn ssa_layout(s: Ssa&) {
@@ -238,14 +243,27 @@ fn ssa_layout(s: Ssa&) {
     s.work.clear();
     s.marks.clear();
     s.marks.resize(s.blocks.len, 0); // predecessors that are not placed yet
+    var best_freq: f64[>..] = [];
+    var best_not_rare: bool[>..] = [];
+    best_freq.resize(s.blocks.len, 0.0);
+    best_not_rare.resize(s.blocks.len, false);
     for b in s.order {
         if !s.blocks[b].reached { continue; }
         for k in 0..s.blocks[b].preds {
             let p = s.pred_pool[s.blocks[b].pred + k];
-            if s.blocks[p].rpo < s.blocks[b].rpo && ssa_reaches(s, p, b) { s.marks[b] += 1; }
+            if s.blocks[p].rpo < s.blocks[b].rpo && ssa_reaches(s, p, b) {
+                if s.blocks[p].freq > best_freq[b] { best_freq[b] = s.blocks[p].freq; }
+                if !ssa_rare(s, p) { best_not_rare[b] = true; }
+            }
+        }
+        for k in 0..s.blocks[b].preds {
+            let p = s.pred_pool[s.blocks[b].pred + k];
+            if s.blocks[p].rpo < s.blocks[b].rpo && ssa_reaches(s, p, b) {
+                if !ssa_defer_pred(s, p, best_freq[b], best_not_rare[b]) { s.marks[b] += 1; }
+            }
         }
     }
-    // First what runs often, of that the inner loops, and of those what came last.
+    // First what runs often, of that the inner loops (hot body before cold side-paths), and of those what came last.
     s.ra_turns.clear();
     s.ra_turns.push(0);
     s.work.push(0);
@@ -267,10 +285,16 @@ fn ssa_layout(s: Ssa&) {
                 if ssa_succ(s, b, kq) == t { again = true; }
             }
             if again { continue; }
+            if ssa_defer_pred(s, b, best_freq[t], best_not_rare[t]) { continue; }
             s.marks[t] -= 1;
             if s.marks[t] == 0 {
                 let often: i64 = if ssa_rare(s, t) { 0 } else { 1 << 24 };
-                heap_push(s.work, -((often + s.blocks[t].depth) << 32 | s.ra_turns.len));
+                let h = s.blocks[t].header;
+                let dom = s.blocks[t].idom;
+                let cold_side = (h >= 0 && s.blocks[t].freq < s.blocks[h].freq * 0.25)
+                    || (dom >= 0 && s.blocks[t].freq < s.blocks[dom].freq * 0.15);
+                let prio: i64 = often + s.blocks[t].depth * 2 + (if cold_side { 0 } else { 1 });
+                heap_push(s.work, -(prio << 32 | s.ra_turns.len));
                 s.ra_turns.push(t);
             }
         }
@@ -1150,7 +1174,12 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 let u = ssa_begin(s);
                 if x.a >= 0 { ssa_emit_use(s, x.a, USE_REG); }
                 if x.b >= 0 { ssa_emit_use(s, x.b, USE_REG); }
-                ssa_finish(s, b, op, v, u);
+                var xm: u16 = 0;
+                if op == SO_COPY && x.c > 128 {
+                    let extra = ((x.c as i64) + 31) / 32 - 4;
+                    xm = (((1 as u32) << (extra as! u32)) - 1) as! u16;
+                }
+                ssa_finish(s, b, op, v, u, 0, xm);
                 s.ra_writes += 1;
                 continue;
             }
@@ -1705,6 +1734,10 @@ fn ssa_spill(s: Ssa&, i: i64, after: i64 = 0, avoid: i64 = -1) {
         ssa_push(s, ssa_split(s, i, at));
     }
     let v = s.ra_intervals[i].value;
+    if s.ra_part > 0 && !ssa_on_stack(s, v) && s.values[v].op != SO_MOVI
+        && s.ra_intervals[i].start < s.blocks[s.ra_layout[s.ra_part]].from {
+        s.marks[ssa_block_at(s, s.ra_intervals[i].start)] = 1;
+    }
     if s.values[v].ty == ST_INT && s.values[v].op != SO_MOVI && s.ra_first[v] != i
         && s.ra_intervals[i].point < 0 && s.ra_intervals[i].start >= s.ra_scan_pos
         && (s.ra_intervals[i].next >= 0 || s.blocks[ssa_block_at(s, s.ra_intervals[i].end - 1)].depth > 0) {
@@ -1846,7 +1879,9 @@ fn ssa_allocate(s: Ssa&) {
     }
     s.ra_weight.push(weight);
     s.ra_frame_freq = s.blocks[0].freq;
+    s.marks.clear();
     if s.ra_part > 0 {
+        s.marks.resize(s.blocks.len, 0);
         let cut = s.blocks[s.ra_layout[s.ra_part]].from;
         var ff = 0.0;
         for k in s.ra_part..s.ra_layout.len {
@@ -2121,7 +2156,12 @@ fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
     s.ra_intervals[i].reg = r as! i32;
     s.ra_active[r] = i;
     s.ra_change = min(s.ra_change, s.ra_spans[s.ra_intervals[i].span].hi as i64);
-    if r < 16 && s.pres >> (r as u32) & 1 != 0 { s.ra_used |= (1 as u32) << (r as u32); }
+    if r < 16 && s.pres >> (r as u32) & 1 != 0 {
+        s.ra_used |= (1 as u32) << (r as u32);
+        if s.ra_part > 0 && start < s.blocks[s.ra_layout[s.ra_part]].from {
+            s.marks[ssa_block_at(s, start)] = 1;
+        }
+    }
 }
 
 fn ssa_in_loop(s: const Ssa&, i: i64) -> bool {
@@ -2177,8 +2217,20 @@ fn ssa_try_int(s: Ssa&, i: i64) {
             if fresh_part < 0 || free[r] > free[fresh_part] { fresh_part = r as i64; }
         }
     }
-    let in_bare = s.ra_part > 0 && start < s.blocks[s.ra_layout[s.ra_part]].from;
-    let ffreq = s.ra_frame_freq;
+    var in_bare = s.ra_part > 0 && start < s.blocks[s.ra_layout[s.ra_part]].from;
+    var ffreq = s.ra_frame_freq;
+    if in_bare {
+        var db = ssa_block_at(s, start);
+        while true {
+            if s.marks[db] != 0 {
+                in_bare = false;
+                ffreq = max(ffreq, s.blocks[db].freq);
+                break;
+            }
+            if db == 0 { break; }
+            db = s.blocks[db].idom;
+        }
+    }
     let in_loop = ssa_in_loop(s, i);
     let thresh = if in_bare { if ffreq < s.blocks[0].freq * 0.65 { 12.0 * s.blocks[0].freq } else { 4.0 * s.blocks[0].freq } } else if in_loop { 0.25 * ffreq } else if s.ra_used != 0 { 1.0 * ffreq } else { 2.0 * ffreq };
     if fresh >= 0 {

@@ -907,7 +907,7 @@ fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
         for n0 in 0..parts {
             let k = if side == 0 { n0 } else { parts - 1 - n0 };
             let at = min(k * unit, n - unit);
-            let r = (12 + k) as! u8;
+            let r = (if k < 4 { 12 + k } else { k - 4 }) as! u8;
             let i = if side == 0 { from } else { to };
             let scale = if side == 0 { x.scale >> 2 } else { x.scale & 3 };
             let disp = (if side == 0 { from_disp } else { to_disp }) + at;

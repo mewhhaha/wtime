@@ -40,6 +40,11 @@ fn ssa_narrow(x: SsaBounds, op: u16, holds: bool, n: u64) -> SsaBounds {
     if k == 0 { return SsaBounds { lo: c, hi: c }; }
     var lo = x.lo;
     var hi = x.hi;
+    if k == 1 {
+        if c == 0 && lo == 0 && hi >= 1 { lo = 1; }
+        else { return x; }
+        return ssa_bounds(lo, hi);
+    }
     if k == 3 || k == 7 {
         // Below a number that is not negative without signs: not negative either.
         if c < 0 { return x; }
@@ -85,8 +90,18 @@ inline fn ssa_guard(s: const Ssa&, c: i64, holds: bool, v: i64, x: SsaBounds) ->
         return x;
     }
     let w = s.values[c];
-    if w.a != v as! i32 || w.op < 0x46 || w.op > 0x5A || w.op == 0x50 || !ssa_is_const(s, w.b) { return x; }
-    return ssa_narrow(x, w.op, holds, s.values[w.b].imm);
+    if w.op < 0x46 || w.op > 0x5A || w.op == 0x50 { return x; }
+    if w.a == v as! i32 && ssa_is_const(s, w.b) {
+        return ssa_narrow(x, w.op, holds, s.values[w.b].imm);
+    }
+    // Unsigned strict comparison `u <_u v` or `v >_u u` proves `v >= 1`.
+    let eff = if holds { w.op } else { ssa_opposite(w.op) };
+    if x.lo == 0 && x.hi >= 1 {
+        if (w.b == v as! i32 && (eff == 0x49 || eff == 0x54)) || (w.a == v as! i32 && (eff == 0x4B || eff == 0x56)) {
+            return SsaBounds { lo: 1, hi: x.hi };
+        }
+    }
+    return x;
 }
 
 recursive fn ssa_known(s: Ssa&, b: i64, v: i64, depth: i64) -> SsaBounds {
@@ -159,8 +174,12 @@ recursive fn ssa_known(s: Ssa&, b: i64, v: i64, depth: i64) -> SsaBounds {
         r = SsaBounds { lo: max(r.lo, min(y.lo, z.lo)), hi: min(r.hi, max(y.hi, z.hi)) };
     } else if x.op == 0x83 || x.op == 0x71 {
         // `and` with a number that is not negative.
-        let p = if depth > 0 { ssa_known(s, b, x.b, depth - 1) } else { SsaBounds {} };
-        if p.lo >= 0 && x.op == 0x83 { r = SsaBounds { lo: 0, hi: min(r.hi, p.hi) }; }
+        if depth > 0 {
+            let pb = ssa_known(s, b, x.b, depth - 1);
+            if pb.lo >= 0 && (x.op == 0x83 || pb.hi <= 0xFFFFFFFF) { r = SsaBounds { lo: 0, hi: min(r.hi, pb.hi) }; }
+            let pa = ssa_known(s, b, x.a, depth - 1);
+            if pa.lo >= 0 && (x.op == 0x83 || pa.hi <= 0xFFFFFFFF) { r = SsaBounds { lo: 0, hi: min(r.hi, pa.hi) }; }
+        }
     }
     return ssa_guards(s, b, v, r);
 }
