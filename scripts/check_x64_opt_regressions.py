@@ -5390,6 +5390,46 @@ def check_spill_into_operand(aot: str, conf: str, tmp: Path) -> None:
         assert run_library(so, (0,)) == [expected & 0xFFFFFFFF], count
 
 
+def check_result_in_place(aot: str, conf: str, tmp: Path) -> None:
+    """The first result of `f` is still in its register when it returns from the loop, so only the other two are moved.
+    The register with which they change places must not be that one."""
+    wasm = encode(conf, tmp, "result-in-place", """(module (memory 1)
+        (func $half (param $n i64) (result i64) (local $x i64)
+          (if (i64.gt_s (local.get $n) (i64.const 9))
+            (then (local.set $x (call $half (i64.shr_u (local.get $n) (i64.const 1))))))
+          (i64.add (local.get $x) (local.get $n)))
+        (func $three (param $n i64) (result i64 i64 i64)
+          (i64.store (i32.const 8) (call $half (local.get $n)))
+          (i64.add (local.get $n) (i64.const 1)) (i64.add (local.get $n) (i64.const 8)) (i64.add (local.get $n) (i64.const 15)))
+        (func $f (param $n i64) (result i64 i64 i64)
+          (local $s i64) (local $a i64) (local $b i64) (local $c i64)
+          (local $k0 i64) (local $k1 i64) (local $k2 i64) (local $k3 i64)
+          (local.set $k0 (i64.mul (local.get $n) (i64.const 3)))
+          (local.set $k1 (i64.mul (local.get $n) (i64.const 4)))
+          (local.set $k2 (i64.mul (local.get $n) (i64.const 5)))
+          (local.set $k3 (i64.mul (local.get $n) (i64.const 6)))
+          (loop $l
+            (call $three (local.get $n)) (local.set $c) (local.set $b) (local.set $a)
+            (if (i64.eq (local.get $b) (i64.const 13)) (then (return (local.get $a) (local.get $b) (local.get $c))))
+            (i64.store offset=88 (i32.const 0) (local.get $a))
+            (if (i64.ge_s (local.get $s) (i64.const 1))
+              (then (if (i64.eq (local.get $k1) (i64.const 1)) (then (return (i64.const 1) (local.get $k2) (i64.const 1))))))
+            (if (i64.ge_s (local.get $k3) (i64.const 1))
+              (then (i64.store offset=72 (i32.const 0) (local.get $c))
+                (local.set $s (i64.add (i64.const 1) (call $half (local.get $k0))))))
+            (local.set $n (i64.add (local.get $n) (i64.const 1)))
+            (br_if $l (i64.lt_s (local.get $n) (i64.const 60))))
+          (local.get $a) (local.get $b) (i64.const 1))
+        (func (export "run") (param $n i32) (result i32) (local $a i64) (local $b i64) (local $c i64)
+          (call $f (i64.extend_i32_s (local.get $n))) (local.set $c) (local.set $b) (local.set $a)
+          (i32.wrap_i64 (i64.add (i64.mul (i64.add (i64.mul (local.get $a) (i64.const 100)) (local.get $b)) (i64.const 100))
+            (local.get $c)))))""")
+    for flags in ((), ("--whole-program",)):
+        so = tmp / f"result-in-place-{len(flags)}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", *flags, "-o", str(so)])
+        assert run_library(so, (1, 5)) == [61320, 61320], flags
+
+
 def check_phi_swap_fwd(aot: str, conf: str, cli: str, tmp: Path) -> None:
     # Parallel PHI swap reloaded from stack slots into loop-header GPRs must track
     # pre-edge m.value, never post-edge m.result, in SsaFwd.val, and publish aliases
@@ -5493,6 +5533,7 @@ def main() -> int:
         check_inline_wide_multivalue(aot, conf, tmp)
         check_flags_of_joined_conditions(aot, conf, tmp)
         check_spill_into_operand(aot, conf, tmp)
+        check_result_in_place(aot, conf, tmp)
         check_pure_worker_pool(aot, conf, tmp)
         check_pgo_fold_cmp_reuse_and_lea(aot, conf, tmp)
         check_symbolic_implication_and_u32_bounds(aot, conf, tmp)

@@ -1230,7 +1230,19 @@ fn ssa_find_bare(s: Ssa&, layout: const i64[:]) {
 fn ssa_edge_moves(s: Ssa&, a: X64Asm&, order: const i64[:], place: i64, fwd: SsaFwd&) {
     var k = ssa_lower_bound(order, place << 32);
     while k < order.len && order[k] >> 32 == place { ssa_batch(s, s.ra_edges[order[k] & 0xFFFFFFFF]); k += 1; }
-    if s.ra_batch.len > 0 { ssa_run(s, a, fwd, if place & 1 == 1 { s.blocks[place >> 1].to - 1 } else { s.blocks[place >> 1].from }); }
+    if s.ra_batch.len == 0 { return; }
+    let here = s.blocks[place >> 1];
+    // A result that is already in its register has no move, and nothing at the return says that it is there.
+    var pinned: u32 = 0;
+    let t = if place & 1 == 1 { here.s0 } else { place >> 1 };
+    if t >= 0 && s.blocks[t].pure_ret {
+        let c = s.ra_code[s.blocks[t].from / 4];
+        for u in c.uses..c.uses + c.uses_len {
+            let r = s.ra_uses[u].fixed as i64;
+            if ssa_is_gpr(r) { pinned |= (1 as u32) << (r as! u32); }
+        }
+    }
+    ssa_run(s, a, fwd, if place & 1 == 1 { here.to - 1 } else { here.from }, 0, pinned);
 }
 
 // Stores values made at pos, or at the start of a block, that keep a copy in their slot.
