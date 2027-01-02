@@ -1655,6 +1655,36 @@ fn ssa_opposite(op: u16) -> u16 {
     return base + 3;
 }
 
+// Whether two SSA values are the same value (or equal constants at width w32).
+inline fn ssa_same_val(s: const Ssa&, u: i64, w: i64, w32: bool) -> bool {
+    if u == w { return true; }
+    if !ssa_is_const(s, u) || !ssa_is_const(s, w) { return false; }
+    let a = s.values[u].imm;
+    let b = s.values[w].imm;
+    return if w32 { (a & 0xFFFFFFFF) == (b & 0xFFFFFFFF) } else { a == b };
+}
+
+// If v is a min/max SO_SELECT of two values one of which equals target at width w32, returns the
+// comparison kind (6=le_s, 7=le_u, 8=ge_s, 9=ge_u) guaranteed for (v, target), else -1.
+fn ssa_select_bound_kind(s: const Ssa&, v: i64, target: i64, w32: bool) -> i64 {
+    let sv = s.values[v];
+    if sv.op != SO_SELECT || sv.c < 0 { return -1; }
+    let base: u16 = if w32 { 0x46 } else { 0x51 };
+    let cv = s.values[sv.c];
+    if cv.op < base + 2 || cv.op > base + 9 { return -1; }
+    let sx = if w32 { ssa_low(s, sv.a) } else { sv.a };
+    let sy = if w32 { ssa_low(s, sv.b) } else { sv.b };
+    if !ssa_same_val(s, target, sx, w32) && !ssa_same_val(s, target, sy, w32) { return -1; }
+    var ck: i64 = -1;
+    if ssa_same_val(s, cv.a, sx, w32) && ssa_same_val(s, cv.b, sy, w32) { ck = (cv.op - base) as i64; }
+    else if ssa_same_val(s, cv.a, sy, w32) && ssa_same_val(s, cv.b, sx, w32) { ck = (ssa_mirror(cv.op) - base) as i64; }
+    if ck == 2 || ck == 6 { return 6; } // min_s -> v <=_s sx, sy
+    if ck == 3 || ck == 7 { return 7; } // min_u -> v <=_u sx, sy
+    if ck == 4 || ck == 8 { return 8; } // max_s -> v >=_s sx, sy
+    if ck == 5 || ck == 9 { return 9; } // max_u -> v >=_u sx, sy
+    return -1;
+}
+
 fn ssa_compare(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
     var op = o;
     var a = x;
@@ -1695,6 +1725,17 @@ fn ssa_compare(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
     } else if a == b {
         let k = op - (if w32 { 0x46 } else { 0x51 });
         return ssa_const(s, if k == 0 || k >= 6 { 1 } else { 0 });
+    }
+    let base: u16 = if w32 { 0x46 } else { 0x51 };
+    let ak = ssa_select_bound_kind(s, a, b, w32);
+    if ak >= 0 {
+        let r = ssa_implied_pair(ak as! u16, op - base);
+        if r >= 0 { return ssa_const(s, r as! u64); }
+    }
+    let bk = ssa_select_bound_kind(s, b, a, w32);
+    if bk >= 0 {
+        let r = ssa_implied_pair(bk as! u16, ssa_mirror(op) - base);
+        if r >= 0 { return ssa_const(s, r as! u64); }
     }
     return ssa_pure(s, op, ST_INT, true, a, b, 0);
 }
@@ -2382,7 +2423,8 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
         let n = ssa_pop(s);
         let y = ssa_pop(s);
         let x = ssa_pop(s);
-        if op == 0xFC0A && ssa_is_const(s, n) && s.values[n].imm >= 4 && s.values[n].imm <= (if s.isa >= 3 { SSA_INLINE } else { SSA_INLINE / 2 }) {
+        let copy_limit: u64 = if s.isa >= 3 { if s.blocks[s.current].cold { SSA_INLINE } else { SSA_INLINE * 2 } } else { SSA_INLINE / 2 };
+        if op == 0xFC0A && ssa_is_const(s, n) && s.values[n].imm >= 4 && s.values[n].imm <= copy_limit {
             let size = s.values[n].imm as! i64;
             ssa_check(s, x, 0, size);
             ssa_check(s, y, 0, size);
@@ -2822,6 +2864,70 @@ fn ssa_recall_bits(s: Ssa&, b: i64, c: i64) -> i64 {
     return c;
 }
 
+// Whether m is (n - 1) at width w32.
+fn ssa_is_minus_one(s: const Ssa&, m: i64, n: i64, w32: bool) -> bool {
+    let mv = s.values[m];
+    let add_op: u16 = if w32 { 0x6A } else { 0x7C };
+    let sub_op: u16 = if w32 { 0x6B } else { 0x7D };
+    if mv.op == add_op && mv.a as i64 == n && ssa_is_const(s, mv.b) {
+        let imm = s.values[mv.b].imm;
+        return if w32 { (imm & 0xFFFFFFFF) == 0xFFFFFFFF } else { imm == ~(0 as u64) };
+    }
+    if mv.op == sub_op && mv.a as i64 == n && ssa_is_const(s, mv.b) {
+        return s.values[mv.b].imm == 1;
+    }
+    return false;
+}
+
+inline fn ssa_masked_below_direct(s: const Ssa&, u: i64, n: i64, w32: bool) -> bool {
+    let uv = s.values[u];
+    let and_op: u16 = if w32 { 0x71 } else { 0x83 };
+    return uv.op == and_op && (ssa_is_minus_one(s, uv.a, n, w32) || ssa_is_minus_one(s, uv.b, n, w32));
+}
+
+// Whether u is bitwise-ANDed with (n - 1) at width w32 (directly, or across all non-self args of a phi).
+fn ssa_masked_below(s: const Ssa&, u: i64, n: i64, w32: bool, allow_phi: bool) -> bool {
+    if ssa_masked_below_direct(s, u, n, w32) { return true; }
+    let uv = s.values[u];
+    if allow_phi && uv.op == SO_PHI && uv.b > 0 {
+        var any = false;
+        for k in 0..uv.b {
+            let arg = s.args[uv.a + k];
+            if arg < 0 { continue; }
+            let a = ssa_find(s, arg);
+            if a == u { continue; }
+            if !ssa_masked_below_direct(s, a, n, w32) { return false; }
+            any = true;
+        }
+        return any;
+    }
+    return false;
+}
+
+// Decides `(x & (n - 1)) <_u n` (and mirrored/opposite unsigned comparisons) when `n >= 1` holds at block b.
+fn ssa_decide_masked(s: Ssa&, b: i64, c: i64, allow_phi: bool) -> i64 {
+    let x = s.values[c];
+    let w32 = x.op >= 0x46 && x.op <= 0x4F;
+    let w64 = x.op >= 0x51 && x.op <= 0x5A;
+    if !w32 && !w64 { return c; }
+    let base: u16 = if w32 { 0x46 } else { 0x51 };
+    let k = x.op - base;
+    if k != 3 && k != 5 && k != 7 && k != 9 { return c; }
+    for side in 0..2 {
+        let u = if side == 0 { x.a as i64 } else { x.b as i64 };
+        let n = if side == 0 { x.b as i64 } else { x.a as i64 };
+        if !ssa_masked_below(s, u, n, w32, allow_phi) { continue; }
+        s.tries = SSA_BOUND_STEPS;
+        let nb = ssa_known(s, b, n, 3);
+        if nb.lo >= 1 && (!w32 || nb.hi <= 0xFFFFFFFF) {
+            let tk = if side == 0 { k } else { ssa_mirror(x.op) - base };
+            let r = ssa_implied_pair(3, tk); // u <_u n holds
+            if r >= 0 { return ssa_const(s, r as! u64); }
+        }
+    }
+    return c;
+}
+
 // The condition of a branch at the end of b as far as the branches on the way there leave it open.
 recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     s.steps -= 1;
@@ -2858,7 +2964,10 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     }
     if x.op != 0x72 {
         s.steps -= 20;
-        return if s.steps < 0 { c } else { ssa_decide_compare(s, b, c) };
+        if s.steps < 0 { return c; }
+        let dc = ssa_decide_compare(s, b, c);
+        if dc != c { return dc; }
+        return ssa_decide_masked(s, b, c, false);
     }
     let p = ssa_recall(s, b, x.a);
     let q = ssa_recall(s, b, x.b);
@@ -3065,6 +3174,32 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
                 }
                 phi = next;
             }
+        }
+    }
+    // Now that loop-header phi arguments are populated, fold `(phi & (n - 1)) <_u n` checks.
+    var folded_branch = false;
+    for b in s.order {
+        if !s.blocks[b].reached || s.blocks[b].term != SO_BRANCH { continue; }
+        let c = ssa_find(s, s.blocks[b].cond);
+        let dc = ssa_decide_masked(s, b, c, true);
+        if dc != c && ssa_is_const(s, dc) {
+            s.blocks[b].cond = dc;
+            s.blocks[b].term = SO_JUMP;
+            if s.values[dc].imm & 0xFFFFFFFF == 0 { s.blocks[b].s0 = s.blocks[b].s1; }
+            s.blocks[b].s1 = -1;
+            folded_branch = true;
+        }
+    }
+    if folded_branch {
+        for i in 1..s.order.len {
+            let b = s.order[i];
+            if !s.blocks[b].reached { continue; }
+            var live_in = false;
+            for k in 0..s.blocks[b].preds {
+                let p = s.pred_pool[s.blocks[b].pred + k];
+                if s.blocks[p].rpo < i && s.blocks[p].reached && ssa_reaches(s, p, b) { live_in = true; break; }
+            }
+            if !live_in { s.blocks[b].reached = false; }
         }
     }
 }

@@ -5500,6 +5500,153 @@ def check_phi_swap_fwd(aot: str, conf: str, cli: str, tmp: Path) -> None:
             assert st == 0 and got == want, (tag, n, st, got, want)
 
 
+def check_x64_hot_path_opts(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # 1. Min/max select clamp comparisons + (x & (n - 1)) <_u n hash-probe bounds folding.
+    wat_bounds = """(module
+      (memory 1)
+      (func (export "clamp_sum") (param $start i32) (param $end i32) (param $len i32) (result i32)
+        (local $e i32) (local $s i32)
+        (local.set $e (select (local.get $end) (local.get $len) (i32.lt_u (local.get $end) (local.get $len))))
+        (local.set $s (select (local.get $start) (local.get $e) (i32.lt_u (local.get $start) (local.get $e))))
+        (if (i32.gt_u (local.get $s) (local.get $e)) (then (unreachable)))
+        (if (i32.gt_u (local.get $e) (local.get $len)) (then (unreachable)))
+        (i32.sub (local.get $e) (local.get $s)))
+      (func (export "mask_probe") (param $h i32) (param $len i32) (result i32)
+        (local $mask i32) (local $idx i32) (local $steps i32) (local $acc i32)
+        (if (i32.eqz (local.get $len)) (then (return (i32.const -1))))
+        (local.set $mask (i32.sub (local.get $len) (i32.const 1)))
+        (local.set $idx (i32.and (local.get $h) (local.get $mask)))
+        (block $done (loop $lp
+          (if (i32.ge_u (local.get $idx) (local.get $len)) (then (unreachable)))
+          (local.set $acc (i32.add (local.get $acc) (local.get $idx)))
+          (local.set $steps (i32.add (local.get $steps) (i32.const 1)))
+          (br_if $done (i32.ge_u (local.get $steps) (i32.const 8)))
+          (local.set $idx (i32.and (i32.add (local.get $idx) (i32.const 1)) (local.get $mask)))
+          (br $lp)))
+        (local.get $acc))
+      (func (export "sentinel") (result i32) (i32.const 0)))"""
+    wasm_b = encode(conf, tmp, "hot_bounds", wat_bounds)
+    so_b = tmp / "hot_bounds.so"
+    run([aot, str(wasm_b), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--function-map", "-o", str(so_b)])
+    # Both clamp_sum and mask_probe traps must be completely folded away.
+    if shutil.which("objdump"):
+        mp_b = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so_b}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+        assert len(mp_b) >= 3, mp_b
+        dis_b = run(["objdump", "-d", f"--start-address={hex(mp_b[0][0])}", f"--stop-address={hex(mp_b[2][0])}", str(so_b)]).stdout
+        assert "ud2" not in dis_b and "jmp" in dis_b and "cmovb" in dis_b, dis_b
+    # Single-arg driver for cdylib checks
+    wat_driver = """(module
+      (memory 1)
+      (func $cold_side (param $x i32) (result i32)
+        (i32.add (i32.mul (local.get $x) (i32.const 13)) (i32.const 7)))
+      (func (export "driver") (param $n i32) (result i32)
+        (local $e i32) (local $s i32) (local $len i32) (local $mask i32) (local $idx i32) (local $i i32) (local $acc i32)
+        (local.set $len (i32.or (i32.and (local.get $n) (i32.const 31)) (i32.const 1)))
+        (local.set $e (select (local.get $n) (local.get $len) (i32.lt_u (local.get $n) (local.get $len))))
+        (local.set $s (select (i32.shr_u (local.get $n) (i32.const 1)) (local.get $e)
+                              (i32.lt_u (i32.shr_u (local.get $n) (i32.const 1)) (local.get $e))))
+        (if (i32.gt_u (local.get $s) (local.get $e)) (then (unreachable)))
+        (if (i32.gt_u (local.get $e) (local.get $len)) (then (unreachable)))
+        (local.set $acc (i32.sub (local.get $e) (local.get $s)))
+        (local.set $mask (i32.sub (local.get $len) (i32.const 1)))
+        (local.set $idx (i32.and (local.get $n) (local.get $mask)))
+        (block $done (loop $lp
+          (if (i32.ge_u (local.get $idx) (local.get $len)) (then (unreachable)))
+          (if (i32.eq (i32.and (local.get $i) (i32.const 63)) (i32.const 63))
+            (then (local.set $acc (i32.add (local.get $acc) (call $cold_side (local.get $idx)))))
+            (else (local.set $acc (i32.add (local.get $acc) (local.get $idx)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $idx (i32.and (i32.add (local.get $idx) (i32.const 1)) (local.get $mask)))
+          (br $lp)))
+        (local.get $acc)))"""
+    wasm_d = encode(conf, tmp, "hot_driver", wat_driver)
+    wants_d = {n: int(run([cli, "run", str(wasm_d), "driver", f"i32:{n}"]).stdout.strip()[4:-1]) for n in (0, 1, 7, 16, 65, 200)}
+    for tag, flags in (("plain", []), ("guard", ["--guard-pages"]), ("whole", ["--guard-pages", "--whole-program"])):
+        so_d = tmp / f"hot_driver_{tag}.so"
+        run([aot, str(wasm_d), "--backend", "x64", "--cdylib", *flags, "-o", str(so_d)])
+        for n, want in wants_d.items():
+            st, got = call_cdylib_i32(so_d, "driver", n)
+            assert st == 0 and got == want, (tag, n, st, got, want)
+
+    # 2. Inline AVX2 SO_COPY (129..256 bytes) + variable memcpy stub (128B loop & tail),
+    # including overlapping forward/backward copies, XMM liveness across copy, and OOB trap atomicity.
+    wat_copy = """(module
+      (memory 2)
+      (func $init (local $i i32)
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (i32.const 4096)))
+          (i32.store8 (local.get $i) (i32.and (i32.add (i32.mul (local.get $i) (i32.const 37)) (i32.const 11)) (i32.const 255)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp))))
+      (func $crc (param $off i32) (param $n i32) (result i32)
+        (local $i i32) (local $h i32)
+        (local.set $h (i32.const 2166136261))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load8_u (i32.add (local.get $off) (local.get $i)))) (i32.const 16777619)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (local.get $h))
+      (func (export "copy_cases") (param $mode i32) (result i32)
+        (local $f0 f64) (local $f1 f64) (local $f2 f64) (local $f3 f64)
+        (call $init)
+        (local.set $f0 (f64.const 1.5))
+        (local.set $f1 (f64.const 2.5))
+        (local.set $f2 (f64.const 3.5))
+        (local.set $f3 (f64.const 4.5))
+        ;; Constant 136, 216, 256 byte copies (disjoint, forward overlap, backward overlap)
+        (if (i32.eq (local.get $mode) (i32.const 0)) (then
+          (memory.copy (i32.const 1024) (i32.const 17) (i32.const 216))
+          (return (i32.add (call $crc (i32.const 1024) (i32.const 216))
+                           (i32.trunc_f64_s (f64.add (f64.add (local.get $f0) (local.get $f1)) (f64.add (local.get $f2) (local.get $f3))))))))
+        (if (i32.eq (local.get $mode) (i32.const 1)) (then
+          ;; Backward overlap: dst > src, dst - src < 216
+          (memory.copy (i32.const 64) (i32.const 17) (i32.const 216))
+          (return (call $crc (i32.const 16) (i32.const 300)))))
+        (if (i32.eq (local.get $mode) (i32.const 2)) (then
+          ;; Forward overlap: dst < src
+          (memory.copy (i32.const 17) (i32.const 64) (i32.const 216))
+          (return (call $crc (i32.const 16) (i32.const 300)))))
+        (if (i32.eq (local.get $mode) (i32.const 3)) (then
+          (memory.copy (i32.const 51) (i32.const 19) (i32.const 256))
+          (return (call $crc (i32.const 16) (i32.const 320)))))
+        (if (i32.eq (local.get $mode) (i32.const 4)) (then
+          (memory.copy (i32.const 23) (i32.const 9) (i32.const 136))
+          (return (call $crc (i32.const 0) (i32.const 200)))))
+        ;; Variable-length memcpy stub cases: 128, 129, 160, 192, 200, 255, 256, 300, 512
+        (memory.copy (i32.const 2048) (i32.const 33) (local.get $mode))
+        (call $crc (i32.const 2040) (i32.add (local.get $mode) (i32.const 16))))
+      (func (export "copy_oob_216") (param $off i32) (result i32)
+        (memory.copy (local.get $off) (i32.const 0) (i32.const 216))
+        (i32.const 0)))"""
+    wasm_c = encode(conf, tmp, "hot_copy256", wat_copy)
+    copy_modes = (0, 1, 2, 3, 4, 128, 129, 160, 192, 200, 255, 256, 300, 512)
+    wants_c = {m: int(run([cli, "run", str(wasm_c), "copy_cases", f"i32:{m}"]).stdout.strip()[4:-1]) for m in copy_modes}
+    for tag, flags in (
+        ("plain", []),
+        ("guard", ["--guard-pages"]),
+        ("whole_v2", ["--guard-pages", "--whole-program", "--target-cpu", "x86-64-v2"]),
+        ("whole_v3", ["--guard-pages", "--whole-program", "--target-cpu", "x86-64-v3", "--function-map"]),
+    ):
+        so_c = tmp / f"hot_copy256_{tag}.so"
+        run([aot, str(wasm_c), "--backend", "x64", "--cdylib", *flags, "-o", str(so_c)])
+        if tag == "whole_v3" and shutil.which("objdump"):
+            mp_c = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so_c}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+            # copy_cases is func 2, copy_oob_216 is func 3
+            assert len(mp_c) >= 4, mp_c
+            dis_c = run(["objdump", "-d", f"--start-address={hex(mp_c[2][0])}", f"--stop-address={hex(mp_c[3][0])}", str(so_c)]).stdout
+            assert "vmovdqu" in dis_c, dis_c
+        for m, want in wants_c.items():
+            st, got = call_cdylib_i32(so_c, "copy_cases", m)
+            assert st == 0 and got == want, (tag, m, st, got, want)
+        # Edge of 2-page memory (131072): 131072 - 216 succeeds, 131072 - 215 traps OOB.
+        st_ok, _ = call_cdylib_i32(so_c, "copy_oob_216", 131072 - 216)
+        assert st_ok == 0, (tag, st_ok)
+        st_oob, trap_oob, _, _ = call_cdylib_i32_trap(so_c, "copy_oob_216", 131072 - 215)
+        assert st_oob == 1 and trap_oob == TRAP_OOB, (tag, st_oob, trap_oob)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -5510,6 +5657,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_x64_hot_path_opts(aot, conf, cli, tmp)
         check_phi_swap_fwd(aot, conf, cli, tmp)
         check_hot_latch_spill_recovery(aot, conf, tmp)
         check_pr4_moves_flags_writes(aot, conf, tmp)
