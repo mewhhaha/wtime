@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.65] - 2027-01-02
+
 ### Fixed
 
 - x64 functions that return two or more results could return a wrong one since
