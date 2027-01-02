@@ -4,6 +4,12 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- x64 functions that return two or more results could return a wrong one since
+  v0.18.62. When a result was already in its register and others had to change
+  places, that register could be used for the exchange.
+
 ### Changed
 
 - With `--block-counts`, x64 code is arranged by exact counts of blocks and of
